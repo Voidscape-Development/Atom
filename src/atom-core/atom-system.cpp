@@ -27,9 +27,11 @@ namespace {
 constexpr float kAttractScale = 500.0f;
 /// Longest frame the simulation will integrate in one go, so a stall does not teleport atoms.
 constexpr float kMaxTimeStep = 1.0f / 20.0f;
-/// Fixed step used while prewarming.
+/// Prewarming steps at the usual frame rate, until that would take more than this many steps;
+/// then the steps grow instead. It runs under the source's lock while the stream is rendering, so
+/// what it may cost is bounded rather than what it may cover.
 constexpr float kPrewarmStep = 1.0f / 60.0f;
-constexpr int kMaxPrewarmSteps = 1200;
+constexpr int kMaxPrewarmSteps = 240;
 
 } // namespace
 
@@ -92,6 +94,10 @@ void AtomSystem::applyConfig(const EmitterConfig &config, bool allowPrewarm)
 	const bool shapeChanged = config.emission.shapeId != config_.emission.shapeId;
 	const bool layerCountChanged = config.design.layers.size() != config_.design.layers.size();
 	const bool modulesUnchanged = configured_ && sameModules(config, config_);
+	// Not on every configuration: the designer applies one for each slider step, and starting the
+	// sequence over each time would spawn the same atom again and again.
+	const bool reseed = !configured_ || config.emission.randomSeed != config_.emission.randomSeed ||
+			    config.emission.seed != config_.emission.seed;
 
 	config_ = config;
 	configured_ = true;
@@ -99,8 +105,8 @@ void AtomSystem::applyConfig(const EmitterConfig &config, bool allowPrewarm)
 	if (config_.design.layers.empty())
 		config_.design = AtomDesign::defaultDesign();
 
-	if (!config_.emission.randomSeed)
-		random_.setSeed(static_cast<uint32_t>(config_.emission.seed) * 2654435761u + 1u);
+	if (reseed)
+		seed();
 
 	if (modulesUnchanged)
 		evaluator_.refreshValues(config_.design, config_.physics, config_.render);
@@ -112,17 +118,20 @@ void AtomSystem::applyConfig(const EmitterConfig &config, bool allowPrewarm)
 	context_.width = width();
 	context_.height = height();
 
-	trailsEnabled_ = config_.design.anyTrails();
-	if (!trailsEnabled_) {
-		trails_.clear();
-	} else {
-		trails_.resize(atoms_.size());
-	}
-
 	if (layerCountChanged) {
 		for (Atom &atom : atoms_)
 			atom.layer = static_cast<uint16_t>(std::min<size_t>(
 				atom.layer, config_.design.layers.empty() ? 0 : config_.design.layers.size() - 1));
+	}
+
+	// Live atoms gain or lose a trail with their kind; those that keep one keep its history.
+	trailsEnabled_ = config_.design.anyTrails();
+	for (size_t i = 0; i < atoms_.size(); ++i) {
+		const bool wanted = config_.design.layers[atoms_[i].layer].trail.enabled;
+		if (wanted && atoms_[i].trail == kNoTrail)
+			giveTrail(i);
+		else if (!wanted)
+			dropTrail(i);
 	}
 
 	if (shapeChanged)
@@ -203,10 +212,42 @@ bool AtomSystem::needsHostTarget() const
 	return endpoint_ && endpoint_->needsHostTarget();
 }
 
+void AtomSystem::seed()
+{
+	if (!config_.emission.randomSeed)
+		random_.setSeed(static_cast<uint32_t>(config_.emission.seed) * 2654435761u + 1u);
+}
+
+void AtomSystem::giveTrail(size_t index)
+{
+	atoms_[index].trail = static_cast<uint32_t>(trails_.size());
+	trails_.emplace_back();
+	trails_.back().push(atoms_[index].pos);
+	trailOwners_.push_back(static_cast<uint32_t>(index));
+}
+
+void AtomSystem::dropTrail(size_t index)
+{
+	const uint32_t slot = atoms_[index].trail;
+	if (slot >= trails_.size())
+		return;
+
+	// The last history moves into the freed slot, and its atom is told where it went.
+	trails_[slot] = trails_.back();
+	trailOwners_[slot] = trailOwners_.back();
+	atoms_[trailOwners_[slot]].trail = slot;
+	trails_.pop_back();
+	trailOwners_.pop_back();
+	atoms_[index].trail = kNoTrail;
+}
+
 void AtomSystem::reset()
 {
+	// A fixed seed means the same effect every time it starts.
+	seed();
 	atoms_.clear();
 	trails_.clear();
+	trailOwners_.clear();
 	spawnAccumulator_ = 0.0f;
 	burstTimer_ = 0.0f;
 	time_ = 0.0;
@@ -217,16 +258,14 @@ void AtomSystem::retire(size_t index)
 	if (index >= atoms_.size())
 		return;
 
+	dropTrail(index);
 	const size_t last = atoms_.size() - 1;
-	if (index != last)
+	if (index != last) {
 		atoms_[index] = atoms_[last];
-	atoms_.pop_back();
-
-	if (trails_.size() > last) {
-		if (index != last)
-			trails_[index] = trails_[last];
-		trails_.pop_back();
+		if (atoms_[index].trail != kNoTrail)
+			trailOwners_[atoms_[index].trail] = static_cast<uint32_t>(index);
 	}
+	atoms_.pop_back();
 }
 
 Vec2 AtomSystem::endpointFor(const Atom &atom) const
@@ -330,10 +369,8 @@ void AtomSystem::spawnOne(const SimContext &context)
 		atom.tint.a *= std::max(0.0f, 1.0f - random_.next() * offset.alpha);
 
 	atoms_.push_back(atom);
-	if (trailsEnabled_) {
-		trails_.emplace_back();
-		trails_.back().push(atom.pos);
-	}
+	if (layer.trail.enabled)
+		giveTrail(atoms_.size() - 1);
 }
 
 void AtomSystem::spawn(size_t count, const SimContext &context)
@@ -401,19 +438,20 @@ void AtomSystem::applyEndpoint(Atom &atom, float dt)
 		atom.expired = true;
 }
 
-void AtomSystem::recordTrail(size_t index, float dt)
+void AtomSystem::recordTrail(Atom &atom, float dt)
 {
-	if (index >= trails_.size() || index >= atoms_.size())
+	if (atom.trail >= trails_.size())
 		return;
 
-	const Atom &atom = atoms_[index];
-	const AtomLayer *layer = evaluator_.layerFor(atom);
-	if (!layer || !layer->trail.enabled)
-		return;
+	const AtomLayer &layer = config_.design.layers[atom.layer];
+	TrailHistory &history = trails_[atom.trail];
+	if (atom.teleported) {
+		history.clear();
+		history.push(atom.pos);
+	}
 
-	TrailHistory &history = trails_[index];
-	const int segments = std::max(2, std::min<int>(layer->trail.segments, static_cast<int>(kMaxTrailPoints)));
-	const float interval = std::max(1.0f / 240.0f, layer->trail.length / static_cast<float>(segments));
+	const int segments = std::max(2, std::min<int>(layer.trail.segments, static_cast<int>(kMaxTrailPoints)));
+	const float interval = std::max(1.0f / 240.0f, layer.trail.length / static_cast<float>(segments));
 
 	history.sampleTimer += dt;
 	while (history.sampleTimer >= interval) {
@@ -487,7 +525,8 @@ void AtomSystem::update(float dt, SimContext context)
 			continue;
 		}
 
-		recordTrail(i, dt);
+		recordTrail(atom, dt);
+		atom.teleported = false;
 		++i;
 	}
 }
@@ -495,12 +534,13 @@ void AtomSystem::update(float dt, SimContext context)
 void AtomSystem::prewarm(const SimContext &context)
 {
 	const float duration =
-		std::min(config_.physics.lifetime * 1.2f, static_cast<float>(kMaxPrewarmSteps) * kPrewarmStep);
-	const int steps = std::max(1, static_cast<int>(duration / kPrewarmStep));
+		std::min(config_.physics.lifetime * 1.2f, static_cast<float>(kMaxPrewarmSteps) * kMaxTimeStep);
+	const float step = std::max(kPrewarmStep, duration / static_cast<float>(kMaxPrewarmSteps));
+	const int steps = std::max(1, static_cast<int>(duration / step));
 
 	SimContext local = context;
 	for (int i = 0; i < steps; ++i)
-		update(kPrewarmStep, local);
+		update(step, local);
 }
 
 } // namespace atom

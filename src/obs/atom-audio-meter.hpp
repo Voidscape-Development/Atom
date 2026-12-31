@@ -50,8 +50,6 @@ public:
 	/// Thread-safe snapshot for the current frame.
 	AudioLevels levels() const;
 
-	const std::string &sourceName() const { return sourceName_; }
-
 private:
 	static void captureCallback(void *param, obs_source_t *source, const struct audio_data *data, bool muted);
 	void process(const struct audio_data *data, bool muted);

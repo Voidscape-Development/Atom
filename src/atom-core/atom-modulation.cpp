@@ -129,15 +129,6 @@ bool ModulationEngine::active() const
 	return false;
 }
 
-bool ModulationEngine::apply(const EmitterConfig &base, const ModContext &context, EmitterConfig &out)
-{
-	if (!active())
-		return false;
-
-	out = base;
-	return applyInPlace(base, context, out);
-}
-
 bool ModulationEngine::applyInPlace(const EmitterConfig &base, const ModContext &context, EmitterConfig &live)
 {
 	if (!active())

@@ -24,14 +24,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 namespace atom {
 
-/// Every parameter the emitter source stores in its settings: the emission and physics field
-/// tables plus the flat, per-module parameters of every registered shape and falloff.
-///
-/// Nothing in the property page is generated from this any more (the designer owns editing), but
-/// it stays the canonical description of an emitter's settings for serialization and for tooling
-/// that needs to enumerate them.
-const ParamSchema &fullEmitterSchema();
-
 /// Builds the OBS property page for an Atom Emitter.
 ///
 /// Editing happens in the Atom Designer, so the page itself is just the way in.

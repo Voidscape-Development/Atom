@@ -180,18 +180,15 @@ void AtomRenderer::stageTrails(const AtomSystem &system, const AtomLayer &layer,
 		return;
 
 	const std::vector<Atom> &atoms = system.atoms();
-	const std::vector<TrailHistory> &trails = system.trails();
 	const DesignEvaluator &evaluator = system.evaluator();
 	const float fade = saturate(layer.trail.fade);
 
 	for (size_t n = 0; n < indices.size(); ++n) {
-		const size_t index = indices[n];
-		if (index >= trails.size())
+		const Atom &atom = atoms[indices[n]];
+		const TrailHistory *trail = system.trailOf(atom);
+		if (!trail || trail->count < 2)
 			continue;
-		const Atom &atom = atoms[index];
-		const TrailHistory &history = trails[index];
-		if (history.count < 2)
-			continue;
+		const TrailHistory &history = *trail;
 
 		const AtomVisual &visual = visuals_[n];
 		const TrailStyle *style = evaluator.trailStyleFor(atom);
@@ -523,7 +520,7 @@ bool AtomRenderer::buildBloom(const AtomSystem &system, Pass pass, float margin,
 	return true;
 }
 
-bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float margin)
+bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float margin, bool linear)
 {
 	BloomChain &chain = chains_[pass == Pass::Behind ? 1 : 0];
 	if (!chain.scene) {
@@ -540,7 +537,10 @@ bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float ma
 
 	gs_effect_t *effect = atomEffect();
 	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
+	gs_eparam_t *linearParam = gs_effect_get_param_by_name(effect, "linearOutput");
 	gs_texture_t *sceneTexture = gs_texrender_get_texture(chain.scene);
+	// The buffers themselves stay sRGB; only what reaches the target is converted.
+	gs_effect_set_float(linearParam, linear ? 1.0f : 0.0f);
 	const uint32_t width = gs_texture_get_width(sceneTexture);
 	const uint32_t height = gs_texture_get_height(sceneTexture);
 
@@ -563,16 +563,18 @@ bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float ma
 		while (gs_effect_loop(effect, "Composite"))
 			gs_draw_sprite(bloom, 0, width, height);
 	}
+	gs_effect_set_float(linearParam, 0.0f);
 	gs_blend_state_pop();
 	gs_matrix_pop();
 
 	return true;
 }
 
-void AtomRenderer::render(const AtomSystem &system, Pass pass, float margin)
+void AtomRenderer::render(const AtomSystem &system, Pass pass, float margin, bool linear)
 {
 	if (!atomEffect())
 		return;
+	gs_eparam_t *linearParam = gs_effect_get_param_by_name(atomEffect(), "linearOutput");
 
 	if (dirty_) {
 		stage(system);
@@ -593,13 +595,15 @@ void AtomRenderer::render(const AtomSystem &system, Pass pass, float margin)
 	if (!uploaded_ || !any)
 		return;
 	// Should the bloom buffers be unavailable, the atoms still draw straight to the target.
-	if (bloom && renderWithBloom(system, pass, margin))
+	if (bloom && renderWithBloom(system, pass, margin, linear))
 		return;
 
+	gs_effect_set_float(linearParam, linear ? 1.0f : 0.0f);
 	gs_blend_state_push();
 	gs_enable_blending(true);
 	draw(system, pass);
 	gs_blend_state_pop();
+	gs_effect_set_float(linearParam, 0.0f);
 }
 
 bool AtomRenderer::capture(const AtomSystem &system, uint32_t width, uint32_t height, const Color &background,

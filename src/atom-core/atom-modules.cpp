@@ -497,6 +497,8 @@ public:
 		if (mode_ == Mode::Wrap) {
 			const float w = right - left;
 			const float h = bottom - top;
+			const float x = atom.pos.x;
+			const float y = atom.pos.y;
 			if (atom.pos.x < left)
 				atom.pos.x += w;
 			else if (atom.pos.x > right)
@@ -505,6 +507,7 @@ public:
 				atom.pos.y += h;
 			else if (atom.pos.y > bottom)
 				atom.pos.y -= h;
+			atom.teleported = atom.pos.x != x || atom.pos.y != y;
 			return;
 		}
 
@@ -549,14 +552,12 @@ public:
 
 	void apply(Atom &atom, float dt, const SimContext &context) override
 	{
-		(void)dt;
-		if (context.objects.empty())
-			return;
-
 		for (const SceneObject &object : context.objects) {
 			Vec2 normal;
+			float fraction = 0.0f;
 			const float distance = object.distance(atom.pos, normal) - margin_;
-			if (distance > 0.0f)
+			// Either already touching, or about to pass through during this step.
+			if (distance > 0.0f && !object.sweep(atom.pos, atom.vel * dt, margin_, fraction, normal))
 				continue;
 
 			if (mode_ == Mode::Kill) {
@@ -564,8 +565,11 @@ public:
 				return;
 			}
 
-			// Push back out along the surface normal, then resolve the velocity.
-			atom.pos += normal * (-distance + 0.01f);
+			// Onto the surface: back out along the normal, or forward to where the path meets it.
+			if (distance > 0.0f)
+				atom.pos += atom.vel * (dt * fraction) + normal * 0.01f;
+			else
+				atom.pos += normal * (-distance + 0.01f);
 
 			if (mode_ == Mode::Stick) {
 				atom.vel = Vec2{0.0f, 0.0f};

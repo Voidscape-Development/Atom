@@ -75,7 +75,11 @@ public:
 	bool emitting() const { return emitting_; }
 
 	const std::vector<Atom> &atoms() const { return atoms_; }
-	const std::vector<TrailHistory> &trails() const { return trails_; }
+	/// The atom's recorded path, or nullptr if its kind draws no trail.
+	const TrailHistory *trailOf(const Atom &atom) const
+	{
+		return atom.trail < trails_.size() ? &trails_[atom.trail] : nullptr;
+	}
 	bool trailsEnabled() const { return trailsEnabled_; }
 	size_t count() const { return atoms_.size(); }
 
@@ -84,7 +88,6 @@ public:
 	/// True when the configured endpoint needs the host to look up an OBS source and fill
 	/// SimContext::target.
 	bool needsHostTarget() const;
-	const std::string &targetSourceName() const { return config_.physics.endpoint.sourceName; }
 
 	/// Emitter surface size in pixels, straight from the config.
 	float width() const { return static_cast<float>(config_.emission.width); }
@@ -110,7 +113,10 @@ private:
 	void spawnOne(const SimContext &context);
 	void applyForces(Atom &atom, float dt, const SimContext &context);
 	void applyEndpoint(Atom &atom, float dt);
-	void recordTrail(size_t index, float dt);
+	void recordTrail(Atom &atom, float dt);
+	void giveTrail(size_t index);
+	void dropTrail(size_t index);
+	void seed();
 	void retire(size_t index);
 	Vec2 endpointFor(const Atom &atom) const;
 
@@ -122,7 +128,10 @@ private:
 	std::vector<std::unique_ptr<Behavior>> behaviors_;
 
 	std::vector<Atom> atoms_;
+	/// Trail histories of the atoms that have one, and the atom each belongs to. A history is a
+	/// few hundred bytes, so atoms of kinds without a trail do not carry one.
 	std::vector<TrailHistory> trails_;
+	std::vector<uint32_t> trailOwners_;
 	bool trailsEnabled_ = false;
 
 	Random random_;

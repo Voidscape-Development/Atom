@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "atom-value.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -69,8 +70,11 @@ public:
 				return;
 			}
 		}
-		entries_.push_back(Entry{std::move(info), std::move(factory)});
-		sorted_ = false;
+		// Kept in order as they are added, so readers on any thread only ever read.
+		const auto after = std::find_if(entries_.begin(), entries_.end(), [&info](const Entry &entry) {
+			return entry.info.order != info.order ? info.order < entry.info.order : info.id < entry.info.id;
+		});
+		entries_.insert(after, Entry{std::move(info), std::move(factory)});
 	}
 
 	const Entry *find(const std::string &id) const
@@ -101,26 +105,14 @@ public:
 	}
 
 	/// All entries, ordered by ModuleInfo::order then id.
-	const std::vector<Entry> &entries() const
-	{
-		if (!sorted_) {
-			std::stable_sort(entries_.begin(), entries_.end(), [](const Entry &a, const Entry &b) {
-				if (a.info.order != b.info.order)
-					return a.info.order < b.info.order;
-				return a.info.id < b.info.id;
-			});
-			sorted_ = true;
-		}
-		return entries_;
-	}
+	const std::vector<Entry> &entries() const { return entries_; }
 
 	std::string defaultId() const { return entries_.empty() ? std::string() : entries().front().info.id; }
 
 	bool empty() const { return entries_.empty(); }
 
 private:
-	mutable std::vector<Entry> entries_;
-	mutable bool sorted_ = true;
+	std::vector<Entry> entries_;
 };
 
 /// Registers the built-in modules. Safe to call more than once.

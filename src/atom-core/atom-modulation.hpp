@@ -74,11 +74,6 @@ public:
 	/// Rebuilds the modulators. Cheap to call when nothing changed: routes are compared first.
 	void setRoutes(const std::vector<ModulationRoute> &routes);
 
-	/// Writes `base` with every enabled route applied into `out`. Returns false when there is
-	/// nothing to do, leaving `out` untouched. Copies the whole configuration, so prefer
-	/// applyInPlace() for anything that runs every frame.
-	bool apply(const EmitterConfig &base, const ModContext &context, EmitterConfig &out);
-
 	/// Applies every enabled route directly to `live`, which must already equal `base` in every
 	/// value no route drives - true of any configuration that started out as a copy of `base`
 	/// and has only been written to by this engine since. Driven values are reset from `base`

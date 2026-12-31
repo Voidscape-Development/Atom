@@ -227,15 +227,15 @@ static void testModulation()
 	context.audio.valid = true;
 	context.audio.level = 0.5f;
 
-	EmitterConfig out;
-	assert(engine.apply(base, context, out));
+	EmitterConfig out = base;
+	assert(engine.applyInPlace(base, context, out));
 	assert(std::abs(out.emission.rate - 300.0f) < 0.01f);
 	assert(std::abs(out.physics.gravity - 300.0f) < 0.01f);
 	// The base is never modified, so routes do not compound frame to frame.
 	assert(base.emission.rate == 100.0f);
 
 	context.audio.level = 0.0f;
-	assert(engine.apply(base, context, out));
+	assert(engine.applyInPlace(base, context, out));
 	assert(std::abs(out.emission.rate - 100.0f) < 0.01f);
 
 	assert(!modulationTargets().empty());
@@ -292,7 +292,8 @@ static void testModulationInPlace()
 	for (int frame = 0; frame < 120; ++frame) {
 		context.audio.level = (frame % 3) * 0.25f;
 		assert(engine.applyInPlace(base, context, live));
-		assert(reference.apply(base, context, copied));
+		copied = base;
+		assert(reference.applyInPlace(base, context, copied));
 
 		const float expected = (100.0f + 400.0f * context.audio.level) * 2.0f;
 		assert(std::abs(live.emission.rate - expected) < 0.01f);
@@ -385,7 +386,84 @@ static void testCollision()
 	behavior->apply(far_, 1.0f / 60.0f, context);
 	assert(far_.vel.x == 5.0f && far_.vel.y == 5.0f);
 
+	// A fast atom about to step clean over the box is stopped at the face it would cross.
+	Atom fast;
+	fast.pos = Vec2{320.0f, 100.0f};
+	fast.vel = Vec2{0.0f, 9000.0f};
+	behavior->apply(fast, 1.0f / 60.0f, context);
+	assert(std::abs(fast.pos.y - 140.0f) < 0.1f && fast.vel.y < 0.0f);
+
+	// Past a corner the push is away from the corner itself, not along a fixed diagonal.
+	box.distance(Vec2{390.0f, 221.0f}, normal);
+	assert(normal.x > 0.99f && normal.y > 0.0f && normal.y < 0.11f);
+
 	printf("collision ok\n");
+}
+
+static void testTrailsAndSeed()
+{
+	EmitterConfig config;
+	config.design = AtomDesign::defaultDesign();
+	config.design.layers.push_back(config.design.layers[0]);
+	config.design.layers[0].trail.enabled = true;
+	config.emission.width = 400;
+	config.emission.height = 200;
+	config.emission.rate = 60.0f;
+	config.emission.prewarm = false;
+	config.emission.randomSeed = false;
+	config.physics.initialSpeed = 600.0f;
+	config.physics.emitAngle = 0.0f;
+	config.physics.emitSpread = 0.0f;
+	config.physics.gravity = 0.0f;
+	config.physics.lifetime = 3.0f;
+	BehaviorInstance wrap;
+	wrap.id = "bounds";
+	wrap.params.set("mode", std::string("wrap"));
+	config.physics.extras.push_back(wrap);
+
+	AtomSystem system;
+	system.configure(config);
+	SimContext context;
+	size_t trailed = 0;
+	for (int frame = 0; frame < 300; ++frame) {
+		system.update(1.0f / 60.0f, context);
+		for (const Atom &atom : system.atoms()) {
+			// Only the kind that draws a trail carries one, and it never spans a wrap.
+			const TrailHistory *trail = system.trailOf(atom);
+			assert((trail != nullptr) == (atom.layer == 0));
+			if (!trail)
+				continue;
+			++trailed;
+			assert((atom.pos - trail->at(0)).length() < 60.0f);
+		}
+	}
+	assert(trailed > 0);
+
+	// Turning the trail off drops the histories; turning it on gives live atoms one again.
+	config.design.layers[0].trail.enabled = false;
+	system.configure(config);
+	for (const Atom &atom : system.atoms())
+		assert(!system.trailOf(atom));
+
+	// A fixed seed is not started over by a reconfiguration, or every atom spawned while a
+	// slider moves would be the same atom.
+	config.emission.shapeId = "box";
+	system.configure(config);
+	system.reset();
+	for (int frame = 0; frame < 4; ++frame) {
+		system.configure(config);
+		system.update(1.0f / 60.0f, context);
+	}
+	assert(system.count() >= 2);
+	assert((system.atoms()[0].spawnPos - system.atoms()[1].spawnPos).length() > 0.01f);
+
+	// A reset does start it over: the same effect every time it begins.
+	const Vec2 first = system.atoms()[0].spawnPos;
+	system.reset();
+	system.update(1.0f / 60.0f, context);
+	assert((system.atoms()[0].spawnPos - first).length() < 1e-4f);
+
+	printf("trails and seed ok\n");
 }
 
 static void testSheets()
@@ -424,6 +502,7 @@ int main()
 	testModulationInPlace();
 	testRotatedObjects();
 	testCollision();
+	testTrailsAndSeed();
 	testSheets();
 
 	for (const AtomPreset &preset : builtinPresets())

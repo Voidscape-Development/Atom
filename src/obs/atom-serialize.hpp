@@ -45,9 +45,6 @@ void setDefaults(obs_data_t *data, const ParamSchema &schema);
 /// switching a shape (or trail style, or fade path) and switching back does not lose settings.
 std::string moduleParamKey(const std::string &prefix, const std::string &moduleId, const std::string &paramId);
 
-/// Copy of `schema` with ids (and visibility expressions) rewritten to their flat keys.
-ParamSchema prefixedSchema(const ParamSchema &schema, const std::string &prefix, const std::string &moduleId);
-
 void writeModuleParams(obs_data_t *data, const std::string &prefix, const std::string &registryName,
 		       const std::string &moduleId, const ParamBag &bag);
 ParamBag readModuleParams(obs_data_t *data, const std::string &prefix, const std::string &registryName,

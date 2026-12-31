@@ -289,6 +289,18 @@ void queueBurst(EmitterSource *emitter, int count)
 	emitter->pendingBursts += count > 0 ? count : std::max(1, emitter->base.emission.burstCount);
 }
 
+/// Kept in the settings as well, so an emitter that was stopped is still stopped after a restart.
+/// Written straight into them, without an update: nothing about the configuration changed.
+void setEmitting(EmitterSource *emitter, bool enabled)
+{
+	{
+		std::lock_guard<std::mutex> lock(emitter->mutex);
+		emitter->system.setEmitting(enabled);
+	}
+	OBSDataAutoRelease settings = obs_source_get_settings(emitter->source);
+	obs_data_set_bool(settings, "emitting", enabled);
+}
+
 void onBurstHotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	(void)id;
@@ -317,8 +329,7 @@ void onToggleHotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pre
 		return;
 
 	EmitterSource *emitter = static_cast<EmitterSource *>(data);
-	std::lock_guard<std::mutex> lock(emitter->mutex);
-	emitter->system.setEmitting(!emitter->system.emitting());
+	setEmitting(emitter, !emitter->system.emitting());
 }
 
 void procBurst(void *data, calldata_t *cd)
@@ -342,9 +353,7 @@ void procSetEmitting(void *data, calldata_t *cd)
 	EmitterSource *emitter = static_cast<EmitterSource *>(data);
 	bool enabled = true;
 	calldata_get_bool(cd, "enabled", &enabled);
-
-	std::lock_guard<std::mutex> lock(emitter->mutex);
-	emitter->system.setEmitting(enabled);
+	setEmitting(emitter, enabled);
 }
 
 void procGetStatus(void *data, calldata_t *cd)
@@ -446,6 +455,7 @@ void *emitterCreate(obs_data_t *settings, obs_source_t *source)
 	emitter->source = source;
 	emitter->filter = obs_source_get_type(source) == OBS_SOURCE_TYPE_FILTER;
 	emitter->margin = static_cast<float>(obs_data_get_int(settings, "filter_margin"));
+	emitter->system.setEmitting(obs_data_get_bool(settings, "emitting"));
 	applyConfiguration(emitter, serialize::configFromData(settings));
 	registerTriggers(emitter, source);
 	signal_handler_connect(obs_get_signal_handler(), "source_rename", onSourceRename, emitter);
@@ -478,6 +488,7 @@ void emitterDefaults(obs_data_t *settings)
 {
 	registerBuiltinModules();
 	serialize::configDefaults(settings);
+	obs_data_set_default_bool(settings, "emitting", true);
 }
 
 obs_properties_t *emitterProperties(void *data)
@@ -598,22 +609,37 @@ void emitterRender(void *data, gs_effect_t *effect)
 	emitter->renderer.render(emitter->system);
 }
 
+/// The filter passes its source through in the source's own colour space, so an HDR source stays
+/// HDR instead of being tone-mapped down to fit an 8-bit buffer.
+gs_color_space filterColorSpace(void *data, size_t count, const gs_color_space *preferred)
+{
+	(void)count;
+	(void)preferred;
+	const gs_color_space spaces[] = {GS_CS_SRGB, GS_CS_SRGB_16F, GS_CS_709_EXTENDED};
+	return obs_source_get_color_space(obs_filter_get_target(static_cast<EmitterSource *>(data)->source),
+					  OBS_COUNTOF(spaces), spaces);
+}
+
 void filterRender(void *data, gs_effect_t *effect)
 {
 	(void)effect;
 	EmitterSource *emitter = static_cast<EmitterSource *>(data);
 	obs_source_t *target = obs_filter_get_target(emitter->source);
-	if (!target || !obs_source_process_filter_begin(emitter->source, GS_RGBA, OBS_ALLOW_DIRECT_RENDERING))
+	const gs_color_space space = filterColorSpace(emitter, 0, nullptr);
+	if (!target || !obs_source_process_filter_begin_with_color_space(
+			       emitter->source, gs_get_format_from_space(space), space, OBS_ALLOW_DIRECT_RENDERING))
 		return;
 
+	// Atom colours are sRGB values; a linear target needs them converted as they are drawn.
+	const bool linear = space == GS_CS_709_EXTENDED;
 	std::lock_guard<std::mutex> lock(emitter->mutex);
 	const float margin = emitter->margin;
 	gs_matrix_push();
 	gs_matrix_translate3f(margin, margin, 0.0f);
-	emitter->renderer.render(emitter->system, AtomRenderer::Pass::Behind, margin);
+	emitter->renderer.render(emitter->system, AtomRenderer::Pass::Behind, margin, linear);
 	obs_source_process_filter_end(emitter->source, obs_get_base_effect(OBS_EFFECT_DEFAULT),
 				      obs_source_get_base_width(target), obs_source_get_base_height(target));
-	emitter->renderer.render(emitter->system, AtomRenderer::Pass::Front, margin);
+	emitter->renderer.render(emitter->system, AtomRenderer::Pass::Front, margin, linear);
 	gs_matrix_pop();
 }
 
@@ -654,6 +680,7 @@ obs_source_info makeFilterInfo()
 	};
 	info.get_defaults = filterDefaults;
 	info.video_render = filterRender;
+	info.video_get_color_space = filterColorSpace;
 	return info;
 }
 

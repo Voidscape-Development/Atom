@@ -199,7 +199,7 @@ const FieldTable<SizeConfig> &sizeFields()
 	static const FieldTable<SizeConfig> fields = [] {
 		FieldTable<SizeConfig> f;
 		f.push_back(bindFloat<SizeConfig>("base", "Atom.Design.Size.Base", &SizeConfig::base, 0.5, 512.0, 0.5,
-						  {}, "px", true));
+						  {}, "px"));
 		f.push_back(bindFloat<SizeConfig>("minimum", "Atom.Design.Size.Minimum", &SizeConfig::minimum, 0.0,
 						  64.0, 0.5, {}, "px"));
 		f.push_back(bindCurve<SizeConfig>("over_life", "Atom.Design.Size.OverLife", &SizeConfig::overLife));
@@ -339,7 +339,7 @@ const FieldTable<PhysicsConfig> &physicsFields()
 						     &PhysicsConfig::gravityAngle, -360.0, 360.0, 1.0, "motion",
 						     "\xC2\xB0"));
 		f.push_back(bindFloat<PhysicsConfig>("speed", "Atom.Physics.InitialSpeed", &PhysicsConfig::initialSpeed,
-						     0.0, 4000.0, 1.0, "motion", "px/s", true));
+						     0.0, 4000.0, 1.0, "motion", "px/s"));
 		f.push_back(bindFloat<PhysicsConfig>("emit_angle", "Atom.Physics.EmitAngle", &PhysicsConfig::emitAngle,
 						     -360.0, 360.0, 1.0, "motion", "\xC2\xB0"));
 		f.push_back(bindFloat<PhysicsConfig>("emit_spread", "Atom.Physics.EmitSpread",
@@ -358,14 +358,14 @@ const FieldTable<PhysicsConfig> &physicsFields()
 								 "motion"),
 					"turbulence!=0"));
 		f.push_back(bindFloat<PhysicsConfig>("lifetime", "Atom.Physics.Lifetime", &PhysicsConfig::lifetime,
-						     0.05, 120.0, 0.05, "life", "s", true));
+						     0.05, 120.0, 0.05, "life", "s"));
 		f.push_back(bindRegistryEnum<PhysicsConfig>("falloff", "Atom.Physics.LifetimeFalloff",
 							    &PhysicsConfig::falloffId, registries::kFalloff, "life"));
 		f.push_back(visibleWhen(bindCurve<PhysicsConfig>("falloff_curve", "Atom.Physics.FalloffCurve",
 								 &PhysicsConfig::falloffCurve, "life"),
 					"falloff=custom"));
 		f.push_back(bindFloat<PhysicsConfig>("spin", "Atom.Physics.Spin", &PhysicsConfig::spin, -720.0, 720.0,
-						     1.0, "motion", "\xC2\xB0/s", true));
+						     1.0, "motion", "\xC2\xB0/s"));
 		f.push_back(bindBool<PhysicsConfig>("align_to_velocity", "Atom.Physics.AlignToVelocity",
 						    &PhysicsConfig::alignToVelocity, "motion"));
 

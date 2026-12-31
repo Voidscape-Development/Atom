@@ -30,6 +30,8 @@ namespace atom {
 /// this caps memory rather than visual length.
 constexpr size_t kMaxTrailPoints = 32;
 
+constexpr uint32_t kNoTrail = 0xFFFFFFFFu;
+
 /// One simulated particle.
 ///
 /// Kept deliberately plain: every per-atom value a module might want to vary lives here, so
@@ -62,6 +64,12 @@ struct Atom {
 	uint16_t layer = 0;
 	/// Set by behaviours (endpoint arrival, collisions, ...) to retire the atom early.
 	bool expired = false;
+	/// Set by a behaviour that moved the atom somewhere else outright (wrapping at a bound), so
+	/// its trail starts over instead of being drawn across the jump.
+	bool teleported = false;
+	/// Index of the atom's TrailHistory in the system's pool, or kNoTrail. Only atoms of a kind
+	/// that draws a trail carry one.
+	uint32_t trail = kNoTrail;
 
 	float normalizedAge() const { return life > 1e-6f ? saturate(age / life) : 1.0f; }
 };
@@ -144,8 +152,10 @@ struct SceneObject {
 
 		if (outside.x > 0.0f || outside.y > 0.0f) {
 			const Vec2 clamped{std::max(outside.x, 0.0f), std::max(outside.y, 0.0f)};
-			const Vec2 localNormal{clamped.x > 0.0f ? (local.x < 0.0f ? -1.0f : 1.0f) : 0.0f,
-					       clamped.y > 0.0f ? (local.y < 0.0f ? -1.0f : 1.0f) : 0.0f};
+			// Away from the nearest point of the rectangle: a face's own normal beside a face,
+			// and the direction from the corner itself past a corner.
+			const Vec2 localNormal{local.x < 0.0f ? -clamped.x : clamped.x,
+					       local.y < 0.0f ? -clamped.y : clamped.y};
 			normal = toWorld(localNormal.normalized());
 			return clamped.length();
 		}
@@ -161,6 +171,45 @@ struct SceneObject {
 	{
 		Vec2 normal;
 		return distance(point, normal) < 0.0f;
+	}
+
+	/// Where a point moving from `from` by `move` first meets the rectangle grown by `margin`,
+	/// as a fraction of the move, with the normal of the face it meets. False if it misses, or
+	/// starts inside. This is what stops a fast atom stepping clean over a thin source.
+	bool sweep(const Vec2 &from, const Vec2 &move, float margin, float &fraction, Vec2 &normal) const
+	{
+		const float radians = deg2rad(rotation);
+		const float c = std::cos(radians);
+		const float s = std::sin(radians);
+		const Vec2 delta = from - center;
+		const float start[2] = {delta.x * c + delta.y * s, delta.y * c - delta.x * s};
+		const float step[2] = {move.x * c + move.y * s, move.y * c - move.x * s};
+		const float half[2] = {std::max(0.5f, halfSize.x) + margin, std::max(0.5f, halfSize.y) + margin};
+
+		float enter = 0.0f;
+		float leave = 1.0f;
+		Vec2 face;
+		for (int axis = 0; axis < 2; ++axis) {
+			if (std::abs(step[axis]) < 1e-6f) {
+				if (std::abs(start[axis]) > half[axis])
+					return false;
+				continue;
+			}
+			const float side = step[axis] > 0.0f ? -1.0f : 1.0f;
+			const float in = (side * half[axis] - start[axis]) / step[axis];
+			const float out = (-side * half[axis] - start[axis]) / step[axis];
+			if (in > enter) {
+				enter = in;
+				face = axis == 0 ? Vec2{side, 0.0f} : Vec2{0.0f, side};
+			}
+			leave = std::min(leave, out);
+		}
+		if (enter <= 0.0f || enter > leave)
+			return false;
+
+		fraction = enter;
+		normal = {face.x * c - face.y * s, face.x * s + face.y * c};
+		return true;
 	}
 };
 

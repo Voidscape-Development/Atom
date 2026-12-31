@@ -28,15 +28,6 @@ namespace atom {
 
 namespace {
 
-std::string combineRules(const std::string &base, const std::string &extra)
-{
-	if (base.empty())
-		return extra;
-	if (extra.empty())
-		return base;
-	return base + ";" + extra;
-}
-
 bool onOpenDesigner(obs_properties_t *props, obs_property_t *property, void *data)
 {
 	(void)props;
@@ -55,39 +46,6 @@ bool onResetEmitter(obs_properties_t *props, obs_property_t *property, void *dat
 }
 
 } // namespace
-
-const ParamSchema &fullEmitterSchema()
-{
-	static const ParamSchema schema = [] {
-		registerBuiltinModules();
-
-		ParamSchema combined = schemaOf(emissionFields());
-		const ParamSchema physics = schemaOf(physicsFields());
-		combined.insert(combined.end(), physics.begin(), physics.end());
-
-		// Per-module parameters live under flat keys, one set per module, tagged with the
-		// condition that selects that module.
-		const auto appendModules = [&combined](const char *prefix, const char *registryName,
-						       const char *selectorId, const char *group) {
-			for (const auto &item : registryEnumItems(registryName)) {
-				ParamSchema moduleSchema = serialize::prefixedSchema(
-					registrySchema(registryName, item.first), prefix, item.first);
-				const std::string rule = std::string(selectorId) + "=" + item.first;
-				for (ParamSpec &spec : moduleSchema) {
-					spec.visibleWhen = combineRules(rule, spec.visibleWhen);
-					spec.group = group;
-					combined.push_back(std::move(spec));
-				}
-			}
-		};
-
-		appendModules("shape", registries::kEmitterShape, "shape", "location");
-		appendModules("falloff", registries::kFalloff, "falloff", "life");
-
-		return combined;
-	}();
-	return schema;
-}
 
 obs_properties_t *buildEmitterProperties(obs_source_t *self)
 {
