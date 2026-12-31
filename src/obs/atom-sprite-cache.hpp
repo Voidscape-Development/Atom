@@ -21,7 +21,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "atom-core/atom-modules.hpp"
 
 #include <graphics/graphics.h>
-#include <graphics/image-file.h>
 
 #include <ctime>
 #include <future>
@@ -50,9 +49,16 @@ public:
 private:
 	/// An image the user chose. It is decoded on a worker, so the render thread never waits on a
 	/// disk, and its file is looked at again once a second so an edited image shows up.
+	struct Pixels {
+		uint8_t *data = nullptr;
+		enum gs_color_format format = GS_UNKNOWN;
+		uint32_t width = 0;
+		uint32_t height = 0;
+	};
+
 	struct Image {
-		gs_image_file_t file = {};
-		std::future<gs_image_file_t> decoding;
+		gs_texture_t *texture = nullptr;
+		std::future<Pixels> decoding;
 		time_t modified = 0;
 		uint64_t checked = 0;
 	};

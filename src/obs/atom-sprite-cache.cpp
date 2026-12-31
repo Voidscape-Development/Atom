@@ -127,9 +127,10 @@ gs_texture_t *SpriteCache::imageTexture(Image &image, const std::string &path)
 		const time_t modified = os_stat(path.c_str(), &info) == 0 ? info.st_mtime : 0;
 		if (image.checked == 0 || modified != image.modified) {
 			image.decoding = std::async(std::launch::async, [path] {
-				gs_image_file_t file = {};
-				gs_image_file_init(&file, path.c_str());
-				return file;
+				Pixels pixels;
+				pixels.data = gs_create_texture_file_data(path.c_str(), &pixels.format, &pixels.width,
+									  &pixels.height);
+				return pixels;
 			});
 		}
 		image.modified = modified;
@@ -137,16 +138,21 @@ gs_texture_t *SpriteCache::imageTexture(Image &image, const std::string &path)
 	}
 
 	if (image.decoding.valid() && image.decoding.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-		gs_image_file_t loaded = image.decoding.get();
-		gs_image_file_init_texture(&loaded);
+		const Pixels loaded = image.decoding.get();
+		const uint8_t *levels[1] = {loaded.data};
+		gs_texture_t *texture =
+			loaded.data ? gs_texture_create(loaded.width, loaded.height, loaded.format, 1, levels, 0)
+				    : nullptr;
+		bfree(loaded.data);
 		// A file caught half-written fails to decode; what was showing stays until it loads.
-		if (loaded.texture)
-			std::swap(image.file, loaded);
-		else
+		if (texture) {
+			gs_texture_destroy(image.texture);
+			image.texture = texture;
+		} else {
 			obs_log(LOG_WARNING, "could not load atom image '%s'", path.c_str());
-		gs_image_file_free(&loaded);
+		}
 	}
-	return image.file.texture;
+	return image.texture;
 }
 
 gs_texture_t *SpriteCache::texture(const std::string &spriteId, const ParamBag &params, const std::string &imagePath)
@@ -192,11 +198,9 @@ void SpriteCache::release(Entry &entry)
 {
 	gs_texture_destroy(entry.mask);
 	if (entry.image) {
-		if (entry.image->decoding.valid()) {
-			gs_image_file_t pending = entry.image->decoding.get();
-			gs_image_file_free(&pending);
-		}
-		gs_image_file_free(&entry.image->file);
+		if (entry.image->decoding.valid())
+			bfree(entry.image->decoding.get().data);
+		gs_texture_destroy(entry.image->texture);
 	}
 }
 
