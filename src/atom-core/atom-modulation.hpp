@@ -44,7 +44,7 @@ struct AudioLevels {
 
 /// Everything a modulator can read.
 struct ModContext {
-	float time = 0.0f;
+	double time = 0.0;
 	float dt = 0.0f;
 	AudioLevels audio;
 };

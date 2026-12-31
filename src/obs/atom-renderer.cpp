@@ -35,6 +35,13 @@ namespace {
 gs_effect_t *g_effect = nullptr;
 bool g_effectFailed = false;
 
+/// Shared by every capture(); they are only ever used one at a time, under the graphics lock.
+gs_texrender_t *g_captureTarget = nullptr;
+gs_stagesurf_t *g_captureStage = nullptr;
+
+/// How much of their opacity the kinds of atom not being edited keep in the designer.
+constexpr float kDimmedAlpha = 0.18f;
+
 gs_effect_t *atomEffect()
 {
 	if (g_effect || g_effectFailed)
@@ -102,6 +109,10 @@ void AtomRenderer::releaseGraphics()
 		g_effect = nullptr;
 	}
 	g_effectFailed = false;
+	gs_texrender_destroy(g_captureTarget);
+	gs_stagesurface_destroy(g_captureStage);
+	g_captureTarget = nullptr;
+	g_captureStage = nullptr;
 	SpriteCache::instance().clear();
 }
 
@@ -228,8 +239,15 @@ void AtomRenderer::stageLayer(const AtomSystem &system, size_t layerIndex, const
 	// Trails, glow and core each need the atom's drawable values. Work them out once and let
 	// all three passes read them, rather than evaluating the design three times per atom.
 	visuals_.resize(indices.size());
-	for (size_t n = 0; n < indices.size(); ++n)
-		visuals_[n] = evaluator.evaluate(atoms[indices[n]]);
+	const float dim = highlightLayer_ >= 0 && static_cast<size_t>(highlightLayer_) != layerIndex ? kDimmedAlpha
+												     : 1.0f;
+	for (size_t n = 0; n < indices.size(); ++n) {
+		AtomVisual &visual = visuals_[n];
+		visual = evaluator.evaluate(atoms[indices[n]]);
+		visual.color.a *= dim;
+		visual.bloomAlpha *= dim;
+		visual.bloomColor.a *= dim;
+	}
 
 	draw.trailStart = points_.size();
 	if (layer.trail.enabled)
@@ -305,12 +323,8 @@ bool AtomRenderer::uploadVertices()
 	return true;
 }
 
-void AtomRenderer::drawAtoms(const AtomSystem &system, Pass pass)
+void AtomRenderer::stage(const AtomSystem &system)
 {
-	gs_effect_t *effect = atomEffect();
-	if (!effect)
-		return;
-
 	const AtomDesign &design = system.config().design;
 	const std::vector<Atom> &atoms = system.atoms();
 
@@ -324,30 +338,31 @@ void AtomRenderer::drawAtoms(const AtomSystem &system, Pass pass)
 			buckets_[layer].push_back(static_cast<uint32_t>(i));
 	}
 
-	// Every layer's geometry goes into one buffer and one upload; the draws below are just
-	// ranges of it. Layers still draw in order, each as trails, then glow, then the atoms.
+	// Every layer's geometry goes into one buffer and one upload; the draws are just ranges of
+	// it, which is also what lets a filter draw its two passes from the same buffer.
 	points_.clear();
 	texcoords_.clear();
 	colors_.clear();
 	draws_.resize(buckets_.size());
 	for (size_t i = 0; i < buckets_.size(); ++i) {
-		const bool behind = design.layers[i].placementId == "behind";
-		if (pass == Pass::All || behind == (pass == Pass::Behind))
-			stageLayer(system, i, buckets_[i], draws_[i]);
-		else
-			draws_[i] = LayerDraw{};
+		stageLayer(system, i, buckets_[i], draws_[i]);
+		draws_[i].behind = design.layers[i].placementId == "behind";
 	}
+}
 
-	if (!uploadVertices())
-		return;
+void AtomRenderer::draw(const AtomSystem &system, Pass pass)
+{
+	gs_effect_t *effect = atomEffect();
+	const AtomDesign &design = system.config().design;
 
 	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
 	gs_load_vertexbuffer(vertexBuffer_);
 	gs_load_indexbuffer(nullptr);
 
-	for (size_t i = 0; i < draws_.size(); ++i) {
+	// Layers draw in order, each as trails, then glow, then the atoms.
+	for (size_t i = 0; i < draws_.size() && i < design.layers.size(); ++i) {
 		const LayerDraw &draw = draws_[i];
-		if (draw.trailCount + draw.glowCount + draw.coreCount == 0)
+		if (!draw.in(pass))
 			continue;
 
 		const AtomLayer &layer = design.layers[i];
@@ -374,89 +389,56 @@ void AtomRenderer::drawAtoms(const AtomSystem &system, Pass pass)
 
 AtomRenderer::~AtomRenderer()
 {
-	// Buffers belong to the graphics subsystem; the source releases them from a graphics
-	// context before destroying the renderer.
+	obs_enter_graphics();
+	releaseBuffers();
+	obs_leave_graphics();
+}
+
+void AtomRenderer::setHighlightLayer(int layer)
+{
+	dirty_ |= layer != highlightLayer_;
+	highlightLayer_ = layer;
 }
 
 void AtomRenderer::releaseBuffers()
 {
-	if (vertexBuffer_) {
-		gs_vertexbuffer_destroy(vertexBuffer_);
-		vertexBuffer_ = nullptr;
-	}
+	gs_vertexbuffer_destroy(vertexBuffer_);
+	vertexBuffer_ = nullptr;
 	vertexCapacity_ = 0;
 	underusedFrames_ = 0;
+	dirty_ = true;
 	releaseBloomBuffers();
 }
 
 void AtomRenderer::releaseBloomBuffers()
 {
-	if (scene_) {
-		gs_texrender_destroy(scene_);
-		scene_ = nullptr;
+	for (BloomChain &chain : chains_) {
+		gs_texrender_destroy(chain.scene);
+		gs_texrender_destroy(chain.blurA);
+		gs_texrender_destroy(chain.blurB);
+		chain = BloomChain{};
 	}
-	if (bloomA_) {
-		gs_texrender_destroy(bloomA_);
-		bloomA_ = nullptr;
-	}
-	if (bloomB_) {
-		gs_texrender_destroy(bloomB_);
-		bloomB_ = nullptr;
-	}
-	sceneWidth_ = sceneHeight_ = bloomWidth_ = bloomHeight_ = 0;
 }
 
-bool AtomRenderer::ensureBuffers(uint32_t width, uint32_t height, uint32_t bloomWidth, uint32_t bloomHeight)
+bool AtomRenderer::buildBloom(const AtomSystem &system, Pass pass, float margin, BloomChain &chain)
 {
-	if (width == 0 || height == 0 || bloomWidth == 0 || bloomHeight == 0)
-		return false;
-
-	// gs_texrender objects keep their own size, so they only need recreating when it changes.
-	if (!scene_)
-		scene_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-	if (!bloomA_ || bloomWidth != bloomWidth_ || bloomHeight != bloomHeight_) {
-		if (bloomA_)
-			gs_texrender_destroy(bloomA_);
-		if (bloomB_)
-			gs_texrender_destroy(bloomB_);
-		bloomA_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-		bloomB_ = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-	}
-
-	sceneWidth_ = width;
-	sceneHeight_ = height;
-	bloomWidth_ = bloomWidth;
-	bloomHeight_ = bloomHeight;
-	return scene_ && bloomA_ && bloomB_;
-}
-
-bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float margin)
-{
+	gs_effect_t *effect = atomEffect();
+	const RenderConfig &render = system.config().render;
 	const uint32_t pad = static_cast<uint32_t>(std::max(0.0f, margin)) * 2;
 	const uint32_t width = system.config().emission.width + pad;
 	const uint32_t height = system.config().emission.height + pad;
-
-	gs_effect_t *effect = atomEffect();
-	if (!effect)
-		return false;
-
-	const RenderConfig &render = system.config().render;
 	const uint32_t downscale = static_cast<uint32_t>(std::max(1, render.bloomDownscale));
 	const uint32_t bloomWidth = std::max(1u, width / downscale);
 	const uint32_t bloomHeight = std::max(1u, height / downscale);
 
-	if (!ensureBuffers(width, height, bloomWidth, bloomHeight))
-		return false;
-
 	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
 	gs_eparam_t *thresholdParam = gs_effect_get_param_by_name(effect, "threshold");
-	gs_eparam_t *intensityParam = gs_effect_get_param_by_name(effect, "intensity");
 	gs_eparam_t *texelParam = gs_effect_get_param_by_name(effect, "texel");
 
 	// 1. Atoms into their own buffer. Separate blending for colour and alpha keeps the result
 	//    premultiplied, which is what makes the composite below correct over any background.
-	gs_texrender_reset(scene_);
-	if (gs_texrender_begin(scene_, width, height)) {
+	gs_texrender_reset(chain.scene);
+	if (gs_texrender_begin(chain.scene, width, height)) {
 		struct vec4 clear;
 		vec4_zero(&clear);
 		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
@@ -465,21 +447,21 @@ bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float ma
 
 		gs_blend_state_push();
 		gs_enable_blending(true);
-		drawAtoms(system, pass);
+		draw(system, pass);
 		gs_blend_state_pop();
 
-		gs_texrender_end(scene_);
+		gs_texrender_end(chain.scene);
 	} else {
 		return false;
 	}
 
-	gs_texture_t *sceneTexture = gs_texrender_get_texture(scene_);
+	gs_texture_t *sceneTexture = gs_texrender_get_texture(chain.scene);
 	if (!sceneTexture)
 		return false;
 
 	// 2. Bright pass into the half-size buffer.
-	gs_texrender_reset(bloomA_);
-	if (gs_texrender_begin(bloomA_, bloomWidth, bloomHeight)) {
+	gs_texrender_reset(chain.blurA);
+	if (gs_texrender_begin(chain.blurA, bloomWidth, bloomHeight)) {
 		struct vec4 clear;
 		vec4_zero(&clear);
 		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
@@ -493,15 +475,15 @@ bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float ma
 			gs_draw_sprite(sceneTexture, 0, bloomWidth, bloomHeight);
 		gs_blend_state_pop();
 
-		gs_texrender_end(bloomA_);
+		gs_texrender_end(chain.blurA);
 	}
 
 	// 3. Separable blur, ping-ponging between the two small buffers.
 	const int iterations = std::max(1, std::min(6, render.bloomIterations));
 	const float radius = std::max(0.5f, render.bloomRadius) / static_cast<float>(downscale);
 
-	gs_texrender_t *source = bloomA_;
-	gs_texrender_t *destination = bloomB_;
+	gs_texrender_t *source = chain.blurA;
+	gs_texrender_t *destination = chain.blurB;
 	for (int i = 0; i < iterations * 2; ++i) {
 		gs_texture_t *input = gs_texrender_get_texture(source);
 		if (!input)
@@ -537,8 +519,33 @@ bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float ma
 		std::swap(source, destination);
 	}
 
-	// 4. Composite: the atoms as they were, then the blurred highlights added on top. The
-	//    buffers start `margin` up and left of the emitter's origin.
+	chain.result = source;
+	return true;
+}
+
+bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float margin)
+{
+	BloomChain &chain = chains_[pass == Pass::Behind ? 1 : 0];
+	if (!chain.scene) {
+		// A texrender sizes itself to whatever it is asked to begin with.
+		chain.scene = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		chain.blurA = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		chain.blurB = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	}
+	if (!chain.scene || !chain.blurA || !chain.blurB)
+		return false;
+	if (!chain.fresh && !buildBloom(system, pass, margin, chain))
+		return false;
+	chain.fresh = true;
+
+	gs_effect_t *effect = atomEffect();
+	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
+	gs_texture_t *sceneTexture = gs_texrender_get_texture(chain.scene);
+	const uint32_t width = gs_texture_get_width(sceneTexture);
+	const uint32_t height = gs_texture_get_height(sceneTexture);
+
+	// The atoms as they were, then the blurred highlights added on top. The buffers start
+	// `margin` up and left of the emitter's origin.
 	gs_matrix_push();
 	gs_matrix_translate3f(-margin, -margin, 0.0f);
 	gs_blend_state_push();
@@ -548,10 +555,11 @@ bool AtomRenderer::renderWithBloom(const AtomSystem &system, Pass pass, float ma
 	while (gs_effect_loop(effect, "Copy"))
 		gs_draw_sprite(sceneTexture, 0, width, height);
 
-	if (gs_texture_t *bloom = gs_texrender_get_texture(source)) {
+	if (gs_texture_t *bloom = gs_texrender_get_texture(chain.result)) {
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ONE);
 		gs_effect_set_texture(image, bloom);
-		gs_effect_set_float(intensityParam, std::max(0.0f, render.bloomIntensity));
+		gs_effect_set_float(gs_effect_get_param_by_name(effect, "intensity"),
+				    std::max(0.0f, system.config().render.bloomIntensity));
 		while (gs_effect_loop(effect, "Composite"))
 			gs_draw_sprite(bloom, 0, width, height);
 	}
@@ -566,24 +574,82 @@ void AtomRenderer::render(const AtomSystem &system, Pass pass, float margin)
 	if (!atomEffect())
 		return;
 
-	const AtomDesign &design = system.config().design;
-	const std::vector<Atom> &atoms = system.atoms();
-	if (design.layers.empty() || atoms.empty())
-		return;
-
-	const RenderConfig &render = system.config().render;
-	if (render.usesPostBloom()) {
-		if (renderWithBloom(system, pass, margin))
-			return;
-		// Buffers unavailable: fall through and draw straight to the target.
-	} else if (scene_) {
-		releaseBloomBuffers();
+	if (dirty_) {
+		stage(system);
+		uploaded_ = uploadVertices();
+		for (BloomChain &chain : chains_)
+			chain.fresh = false;
+		dirty_ = false;
 	}
+
+	const bool bloom = system.config().render.usesPostBloom();
+	if (!bloom && chains_[0].scene)
+		releaseBloomBuffers();
+
+	bool any = false;
+	for (const LayerDraw &layer : draws_)
+		any |= layer.in(pass);
+	// Nothing in this pass: no draw, and above all no bloom chain for an empty buffer.
+	if (!uploaded_ || !any)
+		return;
+	// Should the bloom buffers be unavailable, the atoms still draw straight to the target.
+	if (bloom && renderWithBloom(system, pass, margin))
+		return;
 
 	gs_blend_state_push();
 	gs_enable_blending(true);
-	drawAtoms(system, pass);
+	draw(system, pass);
 	gs_blend_state_pop();
+}
+
+bool AtomRenderer::capture(const AtomSystem &system, uint32_t width, uint32_t height, const Color &background,
+			   std::vector<uint8_t> &rgba)
+{
+	obs_enter_graphics();
+
+	if (!g_captureTarget)
+		g_captureTarget = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	if (g_captureStage && (gs_stagesurface_get_width(g_captureStage) != width ||
+			       gs_stagesurface_get_height(g_captureStage) != height)) {
+		gs_stagesurface_destroy(g_captureStage);
+		g_captureStage = nullptr;
+	}
+	if (!g_captureStage)
+		g_captureStage = gs_stagesurface_create(width, height, GS_RGBA);
+
+	bool ok = false;
+	gs_texrender_reset(g_captureTarget);
+	if (g_captureStage && g_captureTarget && gs_texrender_begin(g_captureTarget, width, height)) {
+		struct vec4 clear;
+		vec4_set(&clear, background.r, background.g, background.b, 1.0f);
+		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+		gs_ortho(0.0f, static_cast<float>(width), 0.0f, static_cast<float>(height), -100.0f, 100.0f);
+
+		const float scale = std::min(static_cast<float>(width) / std::max(1.0f, system.width()),
+					     static_cast<float>(height) / std::max(1.0f, system.height()));
+		gs_matrix_translate3f((static_cast<float>(width) - system.width() * scale) * 0.5f,
+				      (static_cast<float>(height) - system.height() * scale) * 0.5f, 0.0f);
+		gs_matrix_scale3f(scale, scale, 1.0f);
+
+		invalidate();
+		render(system);
+		gs_texrender_end(g_captureTarget);
+
+		gs_stage_texture(g_captureStage, gs_texrender_get_texture(g_captureTarget));
+		uint8_t *data = nullptr;
+		uint32_t stride = 0;
+		if (gs_stagesurface_map(g_captureStage, &data, &stride)) {
+			rgba.resize(static_cast<size_t>(width) * height * 4);
+			for (uint32_t y = 0; y < height; ++y)
+				memcpy(&rgba[static_cast<size_t>(y) * width * 4],
+				       data + static_cast<size_t>(y) * stride, static_cast<size_t>(width) * 4);
+			gs_stagesurface_unmap(g_captureStage);
+			ok = true;
+		}
+	}
+
+	obs_leave_graphics();
+	return ok;
 }
 
 } // namespace atom

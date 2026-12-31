@@ -49,7 +49,8 @@ bool onResetEmitter(obs_properties_t *props, obs_property_t *property, void *dat
 {
 	(void)props;
 	(void)property;
-	sourceResetRequested(static_cast<obs_source_t *>(data));
+	calldata_t none = {};
+	proc_handler_call(obs_source_get_proc_handler(static_cast<obs_source_t *>(data)), "reset", &none);
 	return false;
 }
 

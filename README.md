@@ -128,7 +128,7 @@ The plugin is deliberately split so that new capabilities are additive:
 ```
 src/atom-core/   simulation, module registries, config model   (no OBS, no Qt)
 src/obs/         source, properties, serialization, renderer   (OBS only)
-src/ui/          designer window, editors, preview             (Qt only)
+src/ui/          designer window, editors, preview             (Qt, drawing through src/obs)
 ```
 
 Two ideas do most of the work:
@@ -144,8 +144,12 @@ list of `FieldBinding`s. The designer widgets, the settings serializer and the l
 targets are all generated from those tables, so a new option is one binding plus one locale string
 — and it is audio-reactive for free.
 
-Because `atom-core` knows nothing about OBS, the designer's preview runs the *same* simulation and
-the same `DesignEvaluator` as the rendered source — what you see in the preview is what goes out.
+Because `atom-core` knows nothing about OBS, the designer's preview runs the *same* simulation as
+the rendered source, and it draws each frame with the source's own `AtomRenderer`, read back into
+the window — bloom included, what you see in the preview is what goes out.
+
+An emitter only simulates while something is showing it (a filter: while its source is showing),
+so effects parked in other scenes cost nothing; it picks up where it left off when shown again.
 
 ## Building
 
@@ -163,22 +167,22 @@ cmake --preset ubuntu-x86_64      # or windows-x64 / macos
 cmake --build --preset ubuntu-x86_64
 ```
 
-`atom-core` has no OBS or Qt dependency and has its own test binary:
+`atom-core` has no OBS or Qt dependency, so its tests are a project of their own that needs
+neither installed. CI runs them on every build:
 
 ```sh
-cmake -B build-tests -DATOM_BUILD_TESTS=ON \
-      -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined"
+cmake -S tests -B build-tests -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined"
 cmake --build build-tests --target atom-core-tests && ./build-tests/atom-core-tests
 ```
 
-The same option builds `atom-core-bench`, which prints the per-frame cost of the simulation, the
+The same project builds `atom-core-bench`, which prints the per-frame cost of the simulation, the
 design evaluator and modulation for a stress emitter and every built-in preset, plus a checksum of
 what was simulated. Run it in a release configuration before and after touching a hot path: the
 timings show what the change bought, and an unchanged checksum shows the atoms still do the same
 thing.
 
 ```sh
-cmake -B build-bench -DATOM_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake -S tests -B build-bench -DCMAKE_BUILD_TYPE=Release
 cmake --build build-bench --target atom-core-bench && ./build-bench/atom-core-bench
 ```
 
@@ -195,8 +199,8 @@ Known gaps:
 * The designer preview runs LFO and noise modulation but not audio: it does not tap the audio graph.
 * Modulation targets emission, physics and render parameters; per-layer design values are reachable
   only through the global size, bloom and opacity trims.
-* The endpoint "source in a scene" mode resolves the first scene that contains both the emitter and
-  the target; an emitter used in several scenes at once picks the first match.
+* An emitter used in several scenes at once tracks sources in one of them: the one on screen, or
+  the first if several are. Scenes nested inside other scenes are not followed.
 * Sub-frame emission is not interpolated, so very high rates at low frame rates emit in visible
   clumps.
 * Only `en-US` translations so far.

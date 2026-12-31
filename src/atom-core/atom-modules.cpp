@@ -402,7 +402,8 @@ public:
 	{
 		float strength = strength_;
 		if (gust_ > 0.0f) {
-			const float wave = noise::value3(atom.pos.x * 0.002f, 0.0f, context.time * gustSpeed_);
+			const float wave =
+				noise::value3(atom.pos.x * 0.002f, 0.0f, static_cast<float>(context.time * gustSpeed_));
 			strength *= lerp(1.0f - gust_, 1.0f + gust_, wave);
 		}
 		atom.vel += angleToVector(angle_) * (strength * dt);
@@ -458,7 +459,8 @@ public:
 
 	void apply(Atom &atom, float dt, const SimContext &context) override
 	{
-		const float phase = context.time * frequency_ + atom.randomA * kTwoPi;
+		const float phase =
+			static_cast<float>(std::fmod(context.time * frequency_, 20.0 * kPi)) + atom.randomA * kTwoPi;
 		const Vec2 direction{std::cos(phase * 1.7f + atom.randomB * 6.0f), std::sin(phase)};
 		atom.vel += direction * (strength_ * dt);
 	}
@@ -675,7 +677,7 @@ public:
 
 	float value(const ModContext &context) override
 	{
-		const float t = std::fmod(context.time * rate_ + phase_, 1.0f);
+		const float t = static_cast<float>(std::fmod(context.time * rate_ + phase_, 1.0));
 		if (shape_ == "triangle")
 			return 1.0f - std::abs(t * 2.0f - 1.0f);
 		if (shape_ == "square")
@@ -701,7 +703,7 @@ public:
 
 	float value(const ModContext &context) override
 	{
-		return saturate(noise::value3(context.time * rate_, seed_, 0.0f));
+		return saturate(noise::value3(static_cast<float>(context.time * rate_), seed_, 0.0f));
 	}
 
 private:

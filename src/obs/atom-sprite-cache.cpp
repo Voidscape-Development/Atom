@@ -20,6 +20,11 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "plugin-support.h"
 
 #include <obs-module.h>
+#include <util/platform.h>
+
+#include <chrono>
+#include <sys/stat.h>
+#include <vector>
 
 namespace atom {
 
@@ -30,6 +35,9 @@ namespace {
 constexpr uint32_t kSpriteResolution = 128;
 /// Samples per axis inside each texel. Cheap anti-aliasing for hard-edged shapes.
 constexpr int kSupersample = 2;
+/// Textures kept before the least recently used one is retired. Far more than a scene draws with
+/// at once, far fewer than an afternoon of dragging sliders produces.
+constexpr size_t kMaxSprites = 64;
 
 std::string valueKey(const Value &value)
 {
@@ -48,8 +56,6 @@ std::string valueKey(const Value &value)
 	return "?";
 }
 
-} // namespace
-
 std::string spriteCacheKey(const std::string &spriteId, const ParamBag &params, const std::string &imagePath)
 {
 	std::string key = spriteId;
@@ -66,7 +72,8 @@ std::string spriteCacheKey(const std::string &spriteId, const ParamBag &params, 
 	return key;
 }
 
-std::vector<uint8_t> SpriteCache::rasterize(const std::string &spriteId, const ParamBag &params, uint32_t size)
+/// Rasterizes a mask to CPU memory as 8-bit coverage.
+std::vector<uint8_t> rasterize(const std::string &spriteId, const ParamBag &params, uint32_t size)
 {
 	std::vector<uint8_t> mask(static_cast<size_t>(size) * size, 0);
 
@@ -104,58 +111,104 @@ std::vector<uint8_t> SpriteCache::rasterize(const std::string &spriteId, const P
 	return mask;
 }
 
+} // namespace
+
 SpriteCache &SpriteCache::instance()
 {
 	static SpriteCache cache;
 	return cache;
 }
 
+gs_texture_t *SpriteCache::imageTexture(Image &image, const std::string &path)
+{
+	const uint64_t now = os_gettime_ns();
+	if (!image.decoding.valid() && (image.checked == 0 || now - image.checked > 1000000000ull)) {
+		struct stat info = {};
+		const time_t modified = os_stat(path.c_str(), &info) == 0 ? info.st_mtime : 0;
+		if (image.checked == 0 || modified != image.modified) {
+			image.decoding = std::async(std::launch::async, [path] {
+				Pixels pixels;
+				pixels.data = gs_create_texture_file_data(path.c_str(), &pixels.format, &pixels.width,
+									  &pixels.height);
+				return pixels;
+			});
+		}
+		image.modified = modified;
+		image.checked = now;
+	}
+
+	if (image.decoding.valid() && image.decoding.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+		const Pixels loaded = image.decoding.get();
+		const uint8_t *levels[1] = {loaded.data};
+		gs_texture_t *texture =
+			loaded.data ? gs_texture_create(loaded.width, loaded.height, loaded.format, 1, levels, 0)
+				    : nullptr;
+		bfree(loaded.data);
+		// A file caught half-written fails to decode; what was showing stays until it loads.
+		if (texture) {
+			gs_texture_destroy(image.texture);
+			image.texture = texture;
+		} else {
+			obs_log(LOG_WARNING, "could not load atom image '%s'", path.c_str());
+		}
+	}
+	return image.texture;
+}
+
 gs_texture_t *SpriteCache::texture(const std::string &spriteId, const ParamBag &params, const std::string &imagePath)
 {
 	const std::string key = spriteCacheKey(spriteId, params, imagePath);
-	const auto it = textures_.find(key);
-	if (it != textures_.end())
-		return it->second;
+	const auto found = entries_.find(key);
+	const bool created = found == entries_.end();
+	Entry &entry = created ? entries_[key] : found->second;
+	entry.lastUsed = ++uses_;
 
-	gs_texture_t *texture = nullptr;
-
-	std::unique_ptr<SpriteShape> shape = SpriteRegistry::instance().create(spriteId);
-	if (shape && shape->usesImage()) {
-		if (!imagePath.empty()) {
-			texture = gs_texture_create_from_file(imagePath.c_str());
-			if (!texture)
-				obs_log(LOG_WARNING, "could not load atom image '%s'", imagePath.c_str());
-		}
-	}
-
-	if (!texture) {
+	if (created) {
 		const std::vector<uint8_t> mask = rasterize(spriteId, params, kSpriteResolution);
 
 		// White RGB with the mask in alpha keeps the shader a single multiply against the
 		// atom's colour.
-		std::vector<uint8_t> rgba(mask.size() * 4);
-		for (size_t i = 0; i < mask.size(); ++i) {
-			rgba[i * 4 + 0] = 255;
-			rgba[i * 4 + 1] = 255;
-			rgba[i * 4 + 2] = 255;
+		std::vector<uint8_t> rgba(mask.size() * 4, 255);
+		for (size_t i = 0; i < mask.size(); ++i)
 			rgba[i * 4 + 3] = mask[i];
-		}
 
 		const uint8_t *levels[1] = {rgba.data()};
-		texture = gs_texture_create(kSpriteResolution, kSpriteResolution, GS_RGBA, 1, levels, 0);
+		entry.mask = gs_texture_create(kSpriteResolution, kSpriteResolution, GS_RGBA, 1, levels, 0);
+
+		const std::unique_ptr<SpriteShape> shape = SpriteRegistry::instance().create(spriteId);
+		if (shape && shape->usesImage() && !imagePath.empty())
+			entry.image = std::make_unique<Image>();
+
+		if (entries_.size() > kMaxSprites) {
+			auto oldest = entries_.begin();
+			for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+				if (it->second.lastUsed < oldest->second.lastUsed)
+					oldest = it;
+			}
+			release(oldest->second);
+			entries_.erase(oldest);
+		}
 	}
 
-	textures_[key] = texture;
-	return texture;
+	gs_texture_t *image = entry.image ? imageTexture(*entry.image, imagePath) : nullptr;
+	return image ? image : entry.mask;
+}
+
+void SpriteCache::release(Entry &entry)
+{
+	gs_texture_destroy(entry.mask);
+	if (entry.image) {
+		if (entry.image->decoding.valid())
+			bfree(entry.image->decoding.get().data);
+		gs_texture_destroy(entry.image->texture);
+	}
 }
 
 void SpriteCache::clear()
 {
-	for (auto &entry : textures_) {
-		if (entry.second)
-			gs_texture_destroy(entry.second);
-	}
-	textures_.clear();
+	for (auto &entry : entries_)
+		release(entry.second);
+	entries_.clear();
 }
 
 } // namespace atom

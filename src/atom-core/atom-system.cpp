@@ -209,7 +209,7 @@ void AtomSystem::reset()
 	trails_.clear();
 	spawnAccumulator_ = 0.0f;
 	burstTimer_ = 0.0f;
-	time_ = 0.0f;
+	time_ = 0.0;
 }
 
 void AtomSystem::retire(size_t index)
@@ -357,8 +357,9 @@ void AtomSystem::applyForces(Atom &atom, float dt, const SimContext &context)
 
 	if (physics.turbulence > 0.0f) {
 		const float scale = step_.turbulenceScale;
-		const Vec2 flow = noise::flow(atom.pos.x / scale, atom.pos.y / scale,
-					      context.time * physics.turbulenceSpeed + atom.randomA);
+		const Vec2 flow =
+			noise::flow(atom.pos.x / scale, atom.pos.y / scale,
+				    static_cast<float>(context.time * physics.turbulenceSpeed) + atom.randomA);
 		atom.vel += flow * (physics.turbulence * dt);
 	}
 

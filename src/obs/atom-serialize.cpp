@@ -17,6 +17,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include "atom-serialize.hpp"
+#include "plugin-support.h"
 #include "atom-core/atom-registry.hpp"
 
 namespace atom {
@@ -154,6 +155,12 @@ void writeValue(obs_data_t *data, const ParamSpec &spec, const Value &value)
 
 Value readValue(obs_data_t *data, const ParamSpec &spec)
 {
+	// A key that was neither saved nor given an OBS default is a field newer than the data. It
+	// gets the field's own default; reading it would give 0, false or "".
+	const std::string key = spec.type == ParamType::Vec2 ? axisKey(spec.id, "x") : spec.id;
+	if (!obs_data_has_user_value(data, key.c_str()) && !obs_data_has_default_value(data, key.c_str()))
+		return spec.defaultValue;
+
 	switch (spec.type) {
 	case ParamType::Bool:
 		return Value(obs_data_get_bool(data, spec.id.c_str()));
@@ -373,6 +380,7 @@ AtomDesign designFromData(obs_data_t *data)
 
 void configToData(obs_data_t *data, const EmitterConfig &config)
 {
+	obs_data_set_int(data, "format", kSettingsFormat);
 	writeBag(data, schemaOf(emissionFields()), toBag(config.emission, emissionFields()));
 	writeBag(data, schemaOf(physicsFields()), toBag(config.physics, physicsFields()));
 	writeBag(data, schemaOf(renderFields()), toBag(config.render, renderFields()));
@@ -420,6 +428,11 @@ EmitterConfig configFromData(obs_data_t *data)
 	EmitterConfig config;
 	if (!data)
 		return config;
+
+	// Data without a format predates the stamp and is format 1. Upgrades of older formats go
+	// here, on `data` itself, when kSettingsFormat is next raised.
+	if (obs_data_get_int(data, "format") > kSettingsFormat)
+		obs_log(LOG_WARNING, "settings were saved by a newer version of Atom; unknown options are ignored");
 
 	fromBag(config.emission, readBag(data, schemaOf(emissionFields())), emissionFields());
 	fromBag(config.physics, readBag(data, schemaOf(physicsFields())), physicsFields());

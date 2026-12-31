@@ -128,7 +128,8 @@ private:
 	Random random_;
 	SimContext context_;
 
-	float time_ = 0.0f;
+	/// Double, like every clock here: a float loses whole milliseconds after a few hours on air.
+	double time_ = 0.0;
 	float spawnAccumulator_ = 0.0f;
 	float burstTimer_ = 0.0f;
 	bool emitting_ = true;

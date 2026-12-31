@@ -71,6 +71,18 @@ jobs:
             echo "pluginName=${plugin_name}" >> $GITHUB_OUTPUT
           fi
 
+  core-tests:
+    name: Core Tests 🧪
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and Run atom-core Tests 🧪
+        run: |
+          : Build and Run atom-core Tests 🧪
+          cmake -S tests -B build-tests -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-tests --target atom-core-tests
+          ctest --test-dir build-tests --output-on-failure
+
   macos-build:
     name: Build for macOS 🍏
     runs-on: macos-26
