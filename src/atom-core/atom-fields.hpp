@@ -97,7 +97,7 @@ inline std::string asString(const Value &value, const std::string &fallback = {}
 
 template<typename T, typename M>
 FieldBinding<T> bindFloat(std::string id, std::string label, M T::*member, double min, double max, double step,
-			  std::string group = {}, std::string suffix = {}, bool randomizable = false)
+			  std::string group = {}, std::string suffix = {})
 {
 	ParamSpec spec;
 	spec.id = std::move(id);
@@ -108,7 +108,6 @@ FieldBinding<T> bindFloat(std::string id, std::string label, M T::*member, doubl
 	spec.step = step;
 	spec.group = std::move(group);
 	spec.suffix = std::move(suffix);
-	spec.randomizable = randomizable;
 	spec.defaultValue = static_cast<double>(T().*member);
 
 	return FieldBinding<T>{

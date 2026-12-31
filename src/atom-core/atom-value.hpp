@@ -122,10 +122,6 @@ struct ParamSpec {
 	/// Empty means always visible.
 	std::string visibleWhen;
 	std::string filter;
-
-	/// True when the parameter is meaningfully randomizable per atom, which lets the Offset
-	/// section offer a variance slider for it without hard-coding a list.
-	bool randomizable = false;
 };
 
 using ParamSchema = std::vector<ParamSpec>;

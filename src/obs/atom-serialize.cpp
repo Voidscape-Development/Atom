@@ -257,20 +257,6 @@ std::string moduleParamKey(const std::string &prefix, const std::string &moduleI
 	return prefix + "_" + moduleId + "_" + paramId;
 }
 
-ParamSchema prefixedSchema(const ParamSchema &schema, const std::string &prefix, const std::string &moduleId)
-{
-	ParamSchema out;
-	out.reserve(schema.size());
-	for (const ParamSpec &spec : schema) {
-		ParamSpec copy = spec;
-		copy.id = moduleParamKey(prefix, moduleId, spec.id);
-		if (!copy.visibleWhen.empty())
-			copy.visibleWhen = moduleParamKey(prefix, moduleId, copy.visibleWhen);
-		out.push_back(std::move(copy));
-	}
-	return out;
-}
-
 void writeModuleParams(obs_data_t *data, const std::string &prefix, const std::string &registryName,
 		       const std::string &moduleId, const ParamBag &bag)
 {

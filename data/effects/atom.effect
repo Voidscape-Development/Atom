@@ -13,6 +13,10 @@ uniform float threshold = 0.65;
 uniform float intensity = 1.0;
 uniform float2 texel = {0.0, 0.0};
 
+// Set when the target is a linear (HDR) one: atom colours are sRGB values and are converted on
+// their way out.
+uniform float linearOutput = 0.0;
+
 sampler_state atomSampler {
 	Filter   = Linear;
 	AddressU = Clamp;
@@ -47,10 +51,28 @@ SpriteInOut VSSprite(SpriteInOut vert_in)
 	return vert_out;
 }
 
+float3 ToLinear(float3 c)
+{
+	float3 low = c / 12.92;
+	float3 high = pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4));
+	return float3(c.r <= 0.04045 ? low.r : high.r, c.g <= 0.04045 ? low.g : high.g, c.b <= 0.04045 ? low.b : high.b);
+}
+
+// For the premultiplied buffers: the conversion applies to the colour, not to colour times coverage.
+float4 Output(float4 color)
+{
+	if (linearOutput < 0.5)
+		return color;
+	float coverage = max(color.a, 0.0001);
+	return float4(ToLinear(saturate(color.rgb / coverage)) * coverage, color.a);
+}
+
 float4 PSAtom(VertInOut vert_in) : TARGET
 {
-	float4 texel_color = image.Sample(atomSampler, vert_in.uv);
-	return texel_color * vert_in.color;
+	float4 color = image.Sample(atomSampler, vert_in.uv) * vert_in.color;
+	if (linearOutput > 0.5)
+		color.rgb = ToLinear(saturate(color.rgb));
+	return color;
 }
 
 float4 PSBrightPass(SpriteInOut vert_in) : TARGET
@@ -82,12 +104,12 @@ float4 PSBlur(SpriteInOut vert_in) : TARGET
 
 float4 PSComposite(SpriteInOut vert_in) : TARGET
 {
-	return image.Sample(atomSampler, vert_in.uv) * intensity;
+	return Output(image.Sample(atomSampler, vert_in.uv)) * intensity;
 }
 
 float4 PSCopy(SpriteInOut vert_in) : TARGET
 {
-	return image.Sample(atomSampler, vert_in.uv);
+	return Output(image.Sample(atomSampler, vert_in.uv));
 }
 
 technique Draw

@@ -57,7 +57,7 @@ public:
 	/// Must be called inside a graphics context, i.e. from the source's video_render. `margin`
 	/// widens the drawable area by that many pixels on every side (the atoms keep their own
 	/// coordinates); the caller translates by `margin` so the emitter's origin lands inside it.
-	void render(const AtomSystem &system, Pass pass = Pass::All, float margin = 0.0f);
+	void render(const AtomSystem &system, Pass pass = Pass::All, float margin = 0.0f, bool linear = false);
 
 	/// Draws the system as it is now into a `width` x `height` RGBA image over an opaque
 	/// `background`, letterboxed to keep the emitter's shape. This is the designer's preview and
@@ -113,7 +113,7 @@ private:
 	void releaseBloomBuffers();
 	/// Composites a pass with its bloom, drawing the offscreen buffers first if they are stale.
 	/// Returns false if they could not be created, in which case the caller draws directly.
-	bool renderWithBloom(const AtomSystem &system, Pass pass, float margin);
+	bool renderWithBloom(const AtomSystem &system, Pass pass, float margin, bool linear);
 	bool buildBloom(const AtomSystem &system, Pass pass, float margin, BloomChain &chain);
 
 	/// Scratch buckets of atom indices per design layer, reused between frames.
