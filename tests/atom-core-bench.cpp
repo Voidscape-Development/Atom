@@ -113,7 +113,7 @@ Result run(EmitterConfig config, bool modulated)
 	engine.setRoutes(config.modulation);
 
 	Result result;
-	float time = 0.0f;
+	double time = 0.0;
 	for (int frame = 0; frame < kFrames; ++frame) {
 		time += kStep;
 

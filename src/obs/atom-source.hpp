@@ -33,24 +33,10 @@ constexpr const char *kFilterSourceId = "atom_filter";
 
 void registerEmitterSource();
 
-/// Clears every live atom on a source and restarts its emission schedule.
-void sourceResetRequested(obs_source_t *source);
-
 /// Reads the emitter configuration currently stored on a source.
 EmitterConfig configOfSource(obs_source_t *source);
 
 /// Writes a whole configuration back to a live source, which reconfigures it immediately.
 void applyConfigToSource(obs_source_t *source, const EmitterConfig &config);
-
-/// Trigger commands, addressed by source name.
-///
-/// Hotkeys, the source's own proc handler and the obs-websocket vendor all funnel through these,
-/// so every entry point behaves identically. `count` of 0 means "the configured burst size".
-/// A non-empty `filterName` addresses the Atom Filter of that name on `sourceName` instead.
-/// Each returns false when no emitter by that name exists.
-bool sourceBurst(const std::string &sourceName, const std::string &filterName, int count);
-bool sourceReset(const std::string &sourceName, const std::string &filterName);
-bool sourceSetEmitting(const std::string &sourceName, const std::string &filterName, bool emitting);
-bool sourceStatus(const std::string &sourceName, const std::string &filterName, int &atoms, bool &emitting);
 
 } // namespace atom

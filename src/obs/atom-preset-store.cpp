@@ -50,7 +50,6 @@ obs_data_t *presetToData(const AtomPreset &preset)
 	obs_data_set_string(data, "name", preset.name.c_str());
 	obs_data_set_string(data, "category", preset.category.c_str());
 	obs_data_set_string(data, "description", preset.description.c_str());
-	obs_data_set_int(data, "format", 1);
 
 	obs_data_t *settings = obs_data_create();
 	serialize::configToData(settings, preset.config);
@@ -181,7 +180,14 @@ bool PresetStore::save(const AtomPreset &preset, std::string *error)
 		stored.id = sanitizeId(stored.name);
 	if (stored.category.empty())
 		stored.category = "user";
-	stored.filePath = directory + "/" + sanitizeId(stored.id) + ".json";
+
+	// Saving a preset again overwrites its own file. A new one never takes a file already there:
+	// different names can come out of sanitizeId() the same.
+	const std::string stem = directory + "/" + sanitizeId(stored.id);
+	const AtomPreset *existing = find(stored.id);
+	stored.filePath = existing && !existing->builtin ? existing->filePath : stem + ".json";
+	for (int n = 2; !(existing && !existing->builtin) && os_file_exists(stored.filePath.c_str()); ++n)
+		stored.filePath = stem + "_" + std::to_string(n) + ".json";
 
 	obs_data_t *data = presetToData(stored);
 	const bool ok = obs_data_save_json_safe(data, stored.filePath.c_str(), "tmp", "bak");

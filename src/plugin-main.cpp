@@ -42,10 +42,15 @@ bool obs_module_load(void)
 {
 	atom::registerBuiltinModules();
 	atom::registerEmitterSource();
-	atom::registerTriggerApi();
 
 	obs_log(LOG_INFO, "Atom %s loaded", PLUGIN_VERSION);
 	return true;
+}
+
+/// obs-websocket only takes vendor registrations once every module has loaded.
+void obs_module_post_load(void)
+{
+	atom::registerTriggerApi();
 }
 
 void obs_module_unload(void)

@@ -27,8 +27,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <graphics/matrix4.h>
 #include <graphics/vec3.h>
+#include <obs.hpp>
 
-#include <map>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -56,7 +57,10 @@ struct EmitterSource {
 
 	/// Bursts requested by a hotkey, the proc handler or obs-websocket since the last tick.
 	int pendingBursts = 0;
-	float time = 0.0f;
+	double time = 0.0;
+	/// Where on the endpoint source atoms head for; a "random" anchor is picked once per emitter
+	/// rather than once per frame, so the target holds still.
+	Vec2 anchor{0.5f, 0.5f};
 
 	obs_hotkey_id burstHotkey = OBS_INVALID_HOTKEY_ID;
 	obs_hotkey_id resetHotkey = OBS_INVALID_HOTKEY_ID;
@@ -64,34 +68,13 @@ struct EmitterSource {
 
 	/// Guards everything above between the UI, audio and video threads.
 	std::mutex mutex;
+
+	/// Video thread only. The scene the emitter was last found in, and the seconds left before
+	/// the next look for a better one or for an audio source that was missing.
+	obs_weak_source_t *scene = nullptr;
+	float sceneSearch = 0.0f;
+	float audioRetry = 0.0f;
 };
-
-std::mutex g_instancesMutex;
-std::map<obs_source_t *, EmitterSource *> g_instances;
-
-EmitterSource *lookup(obs_source_t *source)
-{
-	std::lock_guard<std::mutex> lock(g_instancesMutex);
-	const auto it = g_instances.find(source);
-	return it == g_instances.end() ? nullptr : it->second;
-}
-
-/// Finds an emitter by source name, or an Atom Filter by its own name on the source called `name`.
-/// Used by the trigger commands, which address sources the way a hotkey or a websocket client would.
-EmitterSource *lookupByName(const std::string &name, const std::string &filterName)
-{
-	std::lock_guard<std::mutex> lock(g_instancesMutex);
-	for (const auto &entry : g_instances) {
-		if (entry.second->filter != !filterName.empty())
-			continue;
-		obs_source_t *owner = entry.second->filter ? obs_filter_get_parent(entry.first) : entry.first;
-		const char *ownerName = owner ? obs_source_get_name(owner) : nullptr;
-		const char *ownName = obs_source_get_name(entry.first);
-		if (ownerName && name == ownerName && (filterName.empty() || (ownName && filterName == ownName)))
-			return entry.second;
-	}
-	return nullptr;
-}
 
 /// Base size of the source an Atom Filter is applied to, or false when there is none yet.
 bool filterTargetSize(obs_source_t *filter, uint32_t &width, uint32_t &height)
@@ -158,136 +141,142 @@ Vec2 mapIntoEmitter(const matrix4 &targetBox, const matrix4 &emitterInverse, con
 	return {point.x, point.y};
 }
 
+/// What one pass over a scene's items collects for the emitter: where the emitter itself sits, and
+/// the boxes of the items it heads for or collides with, all in scene coordinates.
 struct SceneWalk {
 	obs_source_t *self = nullptr;
-	const char *selfName = nullptr;
-
-	/// Endpoint tracking.
+	/// Endpoint source, or nullptr for none.
 	const char *targetName = nullptr;
-	std::string anchorId;
-	Vec2 target;
-	bool foundTarget = false;
-
-	/// Collision and attraction tracking.
 	bool wantObjects = false;
 	bool trackAll = false;
-	float padding = 0.0f;
 	std::vector<std::string> names;
-	std::vector<SceneObject> objects;
 
-	float width = 1.0f;
-	float height = 1.0f;
+	bool foundSelf = false;
+	bool foundTarget = false;
+	matrix4 selfBox;
+	matrix4 targetBox;
+	std::vector<matrix4> boxes;
 };
 
-/// Builds an emitter-local rectangle from a scene item's box transform.
-SceneObject objectFromItem(obs_sceneitem_t *item, const matrix4 &emitterInverse, const SceneWalk &walk)
+/// Items are matched by identity and walked once. `parent` is the transform of the group being
+/// walked, since items in a group are positioned relative to it.
+void collectItems(obs_scene_t *scene, const matrix4 *parent, SceneWalk &walk)
 {
-	matrix4 box;
-	obs_sceneitem_get_box_transform(item, &box);
+	struct Context {
+		const matrix4 *parent;
+		SceneWalk *walk;
+	} context{parent, &walk};
 
-	const Vec2 corners[4] = {
-		mapIntoEmitter(box, emitterInverse, {0.0f, 0.0f}),
-		mapIntoEmitter(box, emitterInverse, {1.0f, 0.0f}),
-		mapIntoEmitter(box, emitterInverse, {1.0f, 1.0f}),
-		mapIntoEmitter(box, emitterInverse, {0.0f, 1.0f}),
-	};
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
+			const Context *ctx = static_cast<Context *>(param);
+			SceneWalk &walk = *ctx->walk;
+			obs_source_t *source = obs_sceneitem_get_source(item);
+			const char *name = obs_source_get_name(source);
+			const bool group = obs_sceneitem_is_group(item);
 
-	const Vec2 scale{walk.width, walk.height};
-	const Vec2 topLeft{corners[0].x * scale.x, corners[0].y * scale.y};
-	const Vec2 topRight{corners[1].x * scale.x, corners[1].y * scale.y};
-	const Vec2 bottomLeft{corners[3].x * scale.x, corners[3].y * scale.y};
+			matrix4 box;
+			obs_sceneitem_get_box_transform(item, &box);
+			if (ctx->parent)
+				matrix4_mul(&box, &box, ctx->parent);
 
-	SceneObject object;
-	object.center =
-		(topLeft + topRight + Vec2{corners[2].x * scale.x, corners[2].y * scale.y} + bottomLeft) * 0.25f;
-	object.halfSize = {std::max(1.0f, (topRight - topLeft).length() * 0.5f + walk.padding),
-			   std::max(1.0f, (bottomLeft - topLeft).length() * 0.5f + walk.padding)};
-
-	const Vec2 edge = topRight - topLeft;
-	object.rotation = rad2deg(std::atan2(edge.y, edge.x));
-	return object;
-}
-
-bool walkScene(obs_scene_t *scene, SceneWalk &walk)
-{
-	obs_sceneitem_t *selfItem = obs_scene_find_source_recursive(scene, walk.selfName);
-	if (!selfItem)
-		return false;
-
-	matrix4 emitterBox;
-	matrix4 emitterInverse;
-	obs_sceneitem_get_box_transform(selfItem, &emitterBox);
-	if (!matrix4_inv(&emitterInverse, &emitterBox))
-		return false;
-
-	if (walk.targetName && *walk.targetName) {
-		if (obs_sceneitem_t *targetItem = obs_scene_find_source_recursive(scene, walk.targetName)) {
-			matrix4 targetBox;
-			obs_sceneitem_get_box_transform(targetItem, &targetBox);
-
-			static Random random(0x51F3u);
-			walk.target = mapIntoEmitter(targetBox, emitterInverse, anchorPoint(walk.anchorId, random));
-			walk.foundTarget = true;
-		}
-	}
-
-	if (walk.wantObjects) {
-		struct ItemContext {
-			SceneWalk *walk;
-			const matrix4 *emitterInverse;
-		} context{&walk, &emitterInverse};
-
-		obs_scene_enum_items(
-			scene,
-			[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
-				ItemContext *ctx = static_cast<ItemContext *>(param);
-				obs_source_t *itemSource = obs_sceneitem_get_source(item);
-				if (!itemSource || itemSource == ctx->walk->self)
-					return true;
-				if (!obs_sceneitem_visible(item))
-					return true;
-
-				const char *name = obs_source_get_name(itemSource);
-				if (!name)
-					return true;
-
-				if (!ctx->walk->trackAll) {
-					bool wanted = false;
-					for (const std::string &candidate : ctx->walk->names) {
-						if (candidate == name) {
-							wanted = true;
-							break;
-						}
-					}
-					if (!wanted)
-						return true;
-				}
-
-				ctx->walk->objects.push_back(objectFromItem(item, *ctx->emitterInverse, *ctx->walk));
+			if (source == walk.self) {
+				walk.selfBox = box;
+				walk.foundSelf = true;
 				return true;
-			},
-			&context);
-	}
+			}
+			if (!name)
+				return true;
+			if (walk.targetName && !walk.foundTarget && strcmp(name, walk.targetName) == 0) {
+				walk.targetBox = box;
+				walk.foundTarget = true;
+			}
+			if (!obs_sceneitem_visible(item))
+				return true;
 
-	return true;
+			bool tracked = walk.trackAll && !group;
+			for (size_t i = 0; walk.wantObjects && !tracked && i < walk.names.size(); ++i)
+				tracked = walk.names[i] == name;
+			if (walk.wantObjects && tracked)
+				walk.boxes.push_back(box);
+
+			if (group) {
+				matrix4 transform;
+				obs_sceneitem_get_draw_transform(item, &transform);
+				collectItems(obs_sceneitem_group_get_scene(item), &transform, walk);
+			}
+			return true;
+		},
+		&context);
 }
 
-/// Resolves everything the emitter needs from the scene it lives in, in one walk.
-void resolveScene(SceneWalk &walk)
+/// Walks the scene the emitter is in. An emitter used in several scenes follows the one on
+/// screen; the choice is kept and only looked for again, twice a second at most, once that scene
+/// is no longer showing or no longer holds the emitter.
+void resolveScene(EmitterSource *emitter, SceneWalk &walk, float seconds)
 {
-	if (!walk.selfName)
+	OBSSourceAutoRelease scene = obs_weak_source_get_source(emitter->scene);
+	if (scene)
+		collectItems(obs_scene_from_source(scene), nullptr, walk);
+
+	emitter->sceneSearch -= seconds;
+	if ((walk.foundSelf && obs_source_showing(scene)) || emitter->sceneSearch > 0.0f)
 		return;
+	emitter->sceneSearch = 0.5f;
+
+	struct Search {
+		obs_source_t *self;
+		obs_weak_source_t *best;
+	} search{emitter->source, nullptr};
 
 	obs_enum_scenes(
-		[](void *param, obs_source_t *sceneSource) {
-			SceneWalk *ctx = static_cast<SceneWalk *>(param);
-			obs_scene_t *scene = obs_scene_from_source(sceneSource);
-			if (!scene)
+		[](void *param, obs_source_t *candidate) {
+			Search *ctx = static_cast<Search *>(param);
+			SceneWalk probe;
+			probe.self = ctx->self;
+			collectItems(obs_scene_from_source(candidate), nullptr, probe);
+			if (!probe.foundSelf || (ctx->best && !obs_source_showing(candidate)))
 				return true;
-			// Stop at the first scene that contains the emitter.
-			return !walkScene(scene, *ctx);
+
+			obs_weak_source_release(ctx->best);
+			ctx->best = obs_source_get_weak_source(candidate);
+			return !obs_source_showing(candidate);
 		},
-		&walk);
+		&search);
+
+	OBSSourceAutoRelease found = obs_weak_source_get_source(search.best);
+	if (found && found.Get() != scene.Get()) {
+		walk.foundSelf = walk.foundTarget = false;
+		walk.boxes.clear();
+		collectItems(obs_scene_from_source(found), nullptr, walk);
+	}
+	if (found) {
+		obs_weak_source_release(emitter->scene);
+		emitter->scene = search.best;
+	} else {
+		obs_weak_source_release(search.best);
+	}
+}
+
+/// Builds an emitter-local rectangle from a scene item's box transform.
+SceneObject objectFromBox(const matrix4 &box, const matrix4 &emitterInverse, const Vec2 &scale, float padding)
+{
+	const auto corner = [&](float x, float y) {
+		const Vec2 point = mapIntoEmitter(box, emitterInverse, {x, y});
+		return Vec2{point.x * scale.x, point.y * scale.y};
+	};
+	const Vec2 topLeft = corner(0.0f, 0.0f);
+	const Vec2 topRight = corner(1.0f, 0.0f);
+	const Vec2 bottomLeft = corner(0.0f, 1.0f);
+	const Vec2 edge = topRight - topLeft;
+
+	SceneObject object;
+	object.center = (topLeft + topRight + corner(1.0f, 1.0f) + bottomLeft) * 0.25f;
+	object.halfSize = {std::max(1.0f, edge.length() * 0.5f + padding),
+			   std::max(1.0f, (bottomLeft - topLeft).length() * 0.5f + padding)};
+	object.rotation = rad2deg(std::atan2(edge.y, edge.x));
+	return object;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -409,10 +398,44 @@ void applyConfiguration(EmitterSource *emitter, const EmitterConfig &config)
 	emitter->base = config;
 	fitToTarget(emitter->source, emitter->base);
 	emitter->trackedNames = splitNames(config.scene.sources);
+	// Seeded by the emitter itself, so the point survives edits but differs between emitters.
+	Random random(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(emitter) >> 4));
+	emitter->anchor = anchorPoint(config.physics.endpoint.anchorId, random);
 	emitter->modulation.setRoutes(config.modulation);
 	emitter->audio.setEnvelope(config.audio.attack, config.audio.release, config.audio.gain);
 	emitter->audio.attach(config.audio.sourceName);
 	emitter->system.configure(emitter->base);
+	emitter->renderer.invalidate();
+}
+
+/// Settings name other sources, so a rename has to be followed or the link is lost on the next
+/// load. The keys are the audio, endpoint and tracked-source fields of atom-config.cpp.
+void onSourceRename(void *data, calldata_t *cd)
+{
+	EmitterSource *emitter = static_cast<EmitterSource *>(data);
+	const std::string previous = calldata_string(cd, "prev_name");
+	const char *renamed = calldata_string(cd, "new_name");
+
+	OBSDataAutoRelease settings = obs_source_get_settings(emitter->source);
+	bool changed = false;
+	for (const char *key : {"audio_source", "endpoint_source"}) {
+		if (previous == obs_data_get_string(settings, key)) {
+			obs_data_set_string(settings, key, renamed);
+			changed = true;
+		}
+	}
+
+	std::string tracked;
+	bool listed = false;
+	for (const std::string &name : splitNames(obs_data_get_string(settings, "sources"))) {
+		listed |= name == previous;
+		tracked += (tracked.empty() ? "" : ", ") + (name == previous ? renamed : name);
+	}
+	if (listed)
+		obs_data_set_string(settings, "sources", tracked.c_str());
+
+	if (changed || listed)
+		obs_source_update(emitter->source, settings);
 }
 
 void *emitterCreate(obs_data_t *settings, obs_source_t *source)
@@ -425,12 +448,7 @@ void *emitterCreate(obs_data_t *settings, obs_source_t *source)
 	emitter->margin = static_cast<float>(obs_data_get_int(settings, "filter_margin"));
 	applyConfiguration(emitter, serialize::configFromData(settings));
 	registerTriggers(emitter, source);
-
-	{
-		std::lock_guard<std::mutex> lock(g_instancesMutex);
-		g_instances[source] = emitter;
-	}
-
+	signal_handler_connect(obs_get_signal_handler(), "source_rename", onSourceRename, emitter);
 	return emitter;
 }
 
@@ -440,18 +458,9 @@ void emitterDestroy(void *data)
 	if (!emitter)
 		return;
 
-	{
-		std::lock_guard<std::mutex> lock(g_instancesMutex);
-		g_instances.erase(emitter->source);
-	}
-
+	signal_handler_disconnect(obs_get_signal_handler(), "source_rename", onSourceRename, emitter);
 	unregisterTriggers(emitter);
-	emitter->audio.detach();
-
-	obs_enter_graphics();
-	emitter->renderer.releaseBuffers();
-	obs_leave_graphics();
-
+	obs_weak_source_release(emitter->scene);
 	delete emitter;
 }
 
@@ -495,34 +504,47 @@ void emitterTick(void *data, float seconds)
 {
 	EmitterSource *emitter = static_cast<EmitterSource *>(data);
 
-	// A filter follows its source's size; resizing keeps live atoms, so this is cheap.
-	uint32_t targetWidth = 0, targetHeight = 0;
-	if (emitter->filter && filterTargetSize(emitter->source, targetWidth, targetHeight)) {
+	// Nothing simulates an emitter nobody can see. A filter is on screen when its source is.
+	obs_source_t *shown = emitter->filter ? obs_filter_get_parent(emitter->source) : emitter->source;
+	if (!shown || !obs_source_showing(shown)) {
 		std::lock_guard<std::mutex> lock(emitter->mutex);
-		if (targetWidth != emitter->base.emission.width || targetHeight != emitter->base.emission.height)
-			applyConfiguration(emitter, emitter->base);
+		emitter->pendingBursts = 0;
+		return;
 	}
 
 	// Walking OBS' scene list touches OBS locks, so it happens between our own locks rather
 	// than under them.
 	SceneWalk walk;
 	std::string targetName;
+	Vec2 anchor, size;
+	float padding = 0.0f;
 	{
 		std::lock_guard<std::mutex> lock(emitter->mutex);
-		const EmitterConfig &config = emitter->base;
 
-		walk.self = emitter->source;
-		walk.selfName = obs_source_get_name(emitter->source);
-		walk.width = static_cast<float>(config.emission.width);
-		walk.height = static_cast<float>(config.emission.height);
+		// A filter follows its source's size; resizing keeps live atoms, so this is cheap.
+		uint32_t targetWidth = 0, targetHeight = 0;
+		if (emitter->filter && filterTargetSize(emitter->source, targetWidth, targetHeight) &&
+		    (targetWidth != emitter->base.emission.width || targetHeight != emitter->base.emission.height))
+			applyConfiguration(emitter, emitter->base);
 
-		if (emitter->system.needsHostTarget()) {
-			targetName = config.physics.endpoint.sourceName;
-			walk.anchorId = config.physics.endpoint.anchorId;
+		// The audio source may not have existed when the settings were applied: sources load
+		// in no particular order.
+		emitter->audioRetry -= seconds;
+		if (emitter->audioRetry <= 0.0f) {
+			emitter->audioRetry = 1.0f;
+			emitter->audio.attach(emitter->base.audio.sourceName);
 		}
 
+		const EmitterConfig &config = emitter->base;
+		walk.self = emitter->source;
+		size = {static_cast<float>(config.emission.width), static_cast<float>(config.emission.height)};
+		anchor = emitter->anchor;
+		padding = config.scene.padding;
+
+		if (emitter->system.needsHostTarget())
+			targetName = config.physics.endpoint.sourceName;
+
 		walk.trackAll = config.scene.trackAll;
-		walk.padding = config.scene.padding;
 		walk.wantObjects = walk.trackAll || !emitter->trackedNames.empty();
 		// Only pay for the copy when a scene walk is actually going to happen.
 		if (walk.wantObjects && !walk.trackAll)
@@ -531,8 +553,10 @@ void emitterTick(void *data, float seconds)
 
 	walk.targetName = targetName.empty() ? nullptr : targetName.c_str();
 	// A filter is not a scene item of its own, so it has nothing to resolve in a scene.
+	matrix4 emitterInverse;
 	if (!emitter->filter && (walk.targetName || walk.wantObjects))
-		resolveScene(walk);
+		resolveScene(emitter, walk, seconds);
+	const bool placed = walk.foundSelf && matrix4_inv(&emitterInverse, &walk.selfBox);
 
 	std::lock_guard<std::mutex> lock(emitter->mutex);
 	emitter->time += seconds;
@@ -548,11 +572,13 @@ void emitterTick(void *data, float seconds)
 		[&](EmitterConfig &live) { return emitter->modulation.applyInPlace(emitter->base, modContext, live); });
 
 	SimContext context;
-	if (walk.foundTarget) {
+	if (placed && walk.foundTarget) {
+		const Vec2 target = mapIntoEmitter(walk.targetBox, emitterInverse, anchor);
 		context.hasTarget = true;
-		context.target = {walk.target.x * emitter->system.width(), walk.target.y * emitter->system.height()};
+		context.target = {target.x * emitter->system.width(), target.y * emitter->system.height()};
 	}
-	context.objects = std::move(walk.objects);
+	for (size_t i = 0; placed && i < walk.boxes.size(); ++i)
+		context.objects.push_back(objectFromBox(walk.boxes[i], emitterInverse, size, padding));
 
 	if (emitter->pendingBursts > 0) {
 		emitter->system.burst(emitter->pendingBursts);
@@ -560,6 +586,7 @@ void emitterTick(void *data, float seconds)
 	}
 
 	emitter->system.update(seconds, std::move(context));
+	emitter->renderer.invalidate();
 }
 
 void emitterRender(void *data, gs_effect_t *effect)
@@ -640,16 +667,6 @@ void registerEmitterSource()
 	obs_register_source(&filterInfo);
 }
 
-void sourceResetRequested(obs_source_t *source)
-{
-	EmitterSource *emitter = lookup(source);
-	if (!emitter)
-		return;
-
-	std::lock_guard<std::mutex> lock(emitter->mutex);
-	emitter->system.reset();
-}
-
 EmitterConfig configOfSource(obs_source_t *source)
 {
 	if (!source)
@@ -673,50 +690,6 @@ void applyConfigToSource(obs_source_t *source, const EmitterConfig &config)
 	serialize::configToData(settings, config);
 	obs_source_update(source, settings);
 	obs_data_release(settings);
-}
-
-bool sourceBurst(const std::string &sourceName, const std::string &filterName, int count)
-{
-	EmitterSource *emitter = lookupByName(sourceName, filterName);
-	if (!emitter)
-		return false;
-
-	queueBurst(emitter, count);
-	return true;
-}
-
-bool sourceReset(const std::string &sourceName, const std::string &filterName)
-{
-	EmitterSource *emitter = lookupByName(sourceName, filterName);
-	if (!emitter)
-		return false;
-
-	std::lock_guard<std::mutex> lock(emitter->mutex);
-	emitter->system.reset();
-	return true;
-}
-
-bool sourceSetEmitting(const std::string &sourceName, const std::string &filterName, bool emitting)
-{
-	EmitterSource *emitter = lookupByName(sourceName, filterName);
-	if (!emitter)
-		return false;
-
-	std::lock_guard<std::mutex> lock(emitter->mutex);
-	emitter->system.setEmitting(emitting);
-	return true;
-}
-
-bool sourceStatus(const std::string &sourceName, const std::string &filterName, int &atoms, bool &emitting)
-{
-	EmitterSource *emitter = lookupByName(sourceName, filterName);
-	if (!emitter)
-		return false;
-
-	std::lock_guard<std::mutex> lock(emitter->mutex);
-	atoms = static_cast<int>(emitter->system.count());
-	emitting = emitter->system.emitting();
-	return true;
 }
 
 } // namespace atom

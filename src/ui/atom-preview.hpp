@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "atom-core/atom-modulation.hpp"
 #include "atom-core/atom-system.hpp"
+#include "obs/atom-renderer.hpp"
 
 #include <QImage>
 #include <QPointF>
@@ -34,14 +35,10 @@ class QPainter;
 namespace atom {
 namespace ui {
 
-/// Software renderer for an AtomSystem.
-///
-/// It shares the simulation and DesignEvaluator with the OBS renderer, so what the designer shows
-/// is what the source draws. Used for the live preview and for preset thumbnails.
-///
-/// `highlightLayer` dims every other kind of atom, which is how the designer shows which one is
-/// being edited; -1 draws them all normally.
-QImage renderAtomFrame(const AtomSystem &system, const QSize &size, const QColor &background, int highlightLayer = -1);
+/// Draws an AtomSystem into an image with the renderer the source itself uses, so what the
+/// designer shows is what goes out, bloom included. Used for the live preview and for preset
+/// thumbnails. Falls back to a plain `background` if the GPU cannot provide the frame.
+QImage renderAtomFrame(AtomRenderer &renderer, const AtomSystem &system, const QSize &size, const QColor &background);
 
 /// Runs a configuration for `warmup` seconds and returns a single frame.
 QImage renderPresetThumbnail(const EmitterConfig &config, const QSize &size, float warmup = 1.6f);
@@ -102,11 +99,12 @@ private:
 	void tick();
 
 	std::unique_ptr<AtomSystem> system_;
+	AtomRenderer renderer_;
 	/// Modulation runs here too, so LFO and noise routes animate in the preview. Audio reads as
 	/// silence: the designer does not tap the audio graph.
 	ModulationEngine modulation_;
 	EmitterConfig base_;
-	float time_ = 0.0f;
+	double time_ = 0.0;
 	QTimer timer_;
 	QColor background_{18, 18, 22};
 	bool playing_ = true;
@@ -117,7 +115,6 @@ private:
 	void mapping(float &scale, QPointF &offset) const;
 
 	Overlay overlay_ = Overlay::None;
-	int highlightLayer_ = -1;
 	bool checker_ = false;
 	/// Points picked by the configured emitter shape, cached per configuration.
 	std::vector<Vec2> shapeSamples_;

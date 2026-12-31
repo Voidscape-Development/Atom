@@ -25,6 +25,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 namespace atom {
 namespace serialize {
 
+/// Stamped on every saved emitter as "format". Raise it when a saved key changes meaning, and
+/// upgrade older data in configFromData().
+constexpr int kSettingsFormat = 1;
+
 /// Reads/writes a single parameter. Vec2 is stored as `<id>_x` / `<id>_y` so it shows up as two
 /// ordinary sliders in the OBS property page; gradients and curves become nested arrays.
 void writeValue(obs_data_t *data, const ParamSpec &spec, const Value &value);

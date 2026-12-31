@@ -38,55 +38,67 @@ struct VendorRequestCallbackPair {
 
 void *g_vendor = nullptr;
 
-std::string requestedString(obs_data_t *requestData, const char *key)
-{
-	const char *value = obs_data_get_string(requestData, key);
-	return value ? value : "";
-}
-
-void finish(obs_data_t *responseData, bool ok, const char *error = nullptr)
+void finish(obs_data_t *responseData, bool ok)
 {
 	obs_data_set_bool(responseData, "ok", ok);
-	if (!ok && error)
-		obs_data_set_string(responseData, "error", error);
+	if (!ok)
+		obs_data_set_string(responseData, "error", "no such Atom Emitter or Atom Filter");
+}
+
+/// Calls one of the procedures an emitter registers on its own source (see registerTriggers() in
+/// atom-source.cpp), addressed by source name and, for an Atom Filter, the filter's name on it.
+/// The reference held for the call is what keeps the emitter alive while it runs.
+bool call(obs_data_t *requestData, const char *procedure, calldata_t *data)
+{
+	obs_source_t *source = obs_get_source_by_name(obs_data_get_string(requestData, "source"));
+	const char *filterName = obs_data_get_string(requestData, "filter");
+	if (source && *filterName) {
+		obs_source_t *filter = obs_source_get_filter_by_name(source, filterName);
+		obs_source_release(source);
+		source = filter;
+	}
+
+	const std::string id = source ? obs_source_get_unversioned_id(source) : "";
+	const bool ok = (id == kEmitterSourceId || id == kFilterSourceId) &&
+			proc_handler_call(obs_source_get_proc_handler(source), procedure, data);
+	obs_source_release(source);
+	return ok;
 }
 
 void onBurst(obs_data_t *requestData, obs_data_t *responseData, void *)
 {
-	const int count = static_cast<int>(obs_data_get_int(requestData, "count"));
-	finish(responseData,
-	       sourceBurst(requestedString(requestData, "source"), requestedString(requestData, "filter"), count),
-	       "no such Atom Emitter or Atom Filter");
+	calldata_t data = {};
+	calldata_set_int(&data, "count", obs_data_get_int(requestData, "count"));
+	finish(responseData, call(requestData, "burst", &data));
+	calldata_free(&data);
 }
 
 void onReset(obs_data_t *requestData, obs_data_t *responseData, void *)
 {
-	finish(responseData,
-	       sourceReset(requestedString(requestData, "source"), requestedString(requestData, "filter")),
-	       "no such Atom Emitter or Atom Filter");
+	calldata_t data = {};
+	finish(responseData, call(requestData, "reset", &data));
+	calldata_free(&data);
 }
 
 void onSetEmitting(obs_data_t *requestData, obs_data_t *responseData, void *)
 {
 	obs_data_set_default_bool(requestData, "emitting", true);
-	const bool emitting = obs_data_get_bool(requestData, "emitting");
-	finish(responseData,
-	       sourceSetEmitting(requestedString(requestData, "source"), requestedString(requestData, "filter"),
-				 emitting),
-	       "no such Atom Emitter or Atom Filter");
+	calldata_t data = {};
+	calldata_set_bool(&data, "enabled", obs_data_get_bool(requestData, "emitting"));
+	finish(responseData, call(requestData, "set_emitting", &data));
+	calldata_free(&data);
 }
 
 void onStatus(obs_data_t *requestData, obs_data_t *responseData, void *)
 {
-	int atoms = 0;
-	bool emitting = false;
-	const bool ok = sourceStatus(requestedString(requestData, "source"), requestedString(requestData, "filter"),
-				     atoms, emitting);
+	calldata_t data = {};
+	const bool ok = call(requestData, "get_status", &data);
 	if (ok) {
-		obs_data_set_int(responseData, "atoms", atoms);
-		obs_data_set_bool(responseData, "emitting", emitting);
+		obs_data_set_int(responseData, "atoms", calldata_int(&data, "atoms"));
+		obs_data_set_bool(responseData, "emitting", calldata_bool(&data, "emitting"));
 	}
-	finish(responseData, ok, "no such Atom Emitter or Atom Filter");
+	finish(responseData, ok);
+	calldata_free(&data);
 }
 
 /// obs-websocket publishes its vendor API through OBS' global proc handler, so this reaches it

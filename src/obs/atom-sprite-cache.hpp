@@ -21,40 +21,57 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "atom-core/atom-modules.hpp"
 
 #include <graphics/graphics.h>
+#include <graphics/image-file.h>
 
+#include <ctime>
+#include <future>
 #include <map>
+#include <memory>
 #include <string>
-#include <vector>
 
 namespace atom {
 
 /// Rasterizes procedural SpriteShape masks into GPU textures and keeps them around.
 ///
 /// Sprites are pure functions of their parameters, so one texture per (sprite, parameters) pair is
-/// shared by every source using it.
+/// shared by every source using it. Only the most recently used are kept: a slider that feeds a
+/// sprite parameter makes a new texture for every value it passes through.
 class SpriteCache {
 public:
 	static SpriteCache &instance();
 
 	/// Must be called inside a graphics context. Returns nullptr if the sprite cannot be built.
+	/// The texture is good for the draw it was asked for; a later call may retire it.
 	gs_texture_t *texture(const std::string &spriteId, const ParamBag &params, const std::string &imagePath);
-
-	/// Rasterizes a mask to CPU memory as 8-bit coverage; used by the designer preview.
-	static std::vector<uint8_t> rasterize(const std::string &spriteId, const ParamBag &params, uint32_t size);
 
 	/// Frees every cached texture. Must be called inside a graphics context.
 	void clear();
 
-	size_t size() const { return textures_.size(); }
-
 private:
+	/// An image the user chose. It is decoded on a worker, so the render thread never waits on a
+	/// disk, and its file is looked at again once a second so an edited image shows up.
+	struct Image {
+		gs_image_file_t file = {};
+		std::future<gs_image_file_t> decoding;
+		time_t modified = 0;
+		uint64_t checked = 0;
+	};
+
+	struct Entry {
+		/// The procedural mask; for an image sprite, the placeholder until the image has loaded.
+		gs_texture_t *mask = nullptr;
+		std::unique_ptr<Image> image;
+		uint64_t lastUsed = 0;
+	};
+
 	SpriteCache() = default;
 	~SpriteCache() = default;
 
-	std::map<std::string, gs_texture_t *> textures_;
-};
+	static gs_texture_t *imageTexture(Image &image, const std::string &path);
+	static void release(Entry &entry);
 
-/// Stable cache key for a sprite plus its parameters.
-std::string spriteCacheKey(const std::string &spriteId, const ParamBag &params, const std::string &imagePath);
+	std::map<std::string, Entry> entries_;
+	uint64_t uses_ = 0;
+};
 
 } // namespace atom

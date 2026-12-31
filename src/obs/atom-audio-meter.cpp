@@ -50,19 +50,17 @@ AudioMeter::~AudioMeter()
 
 void AudioMeter::attach(const std::string &sourceName)
 {
-	if (sourceName == sourceName_)
+	const bool attached = weakSource_ && !obs_weak_source_expired(weakSource_);
+	if (sourceName == sourceName_ && (attached || sourceName.empty()))
 		return;
 
 	detach();
 	sourceName_ = sourceName;
-	if (sourceName_.empty())
-		return;
 
+	// The source may simply not exist yet; the emitter keeps asking until it does.
 	obs_source_t *source = findSource(sourceName_);
-	if (!source) {
-		// The source may simply not exist yet; the next settings change tries again.
+	if (!source)
 		return;
-	}
 
 	obs_source_add_audio_capture_callback(source, captureCallback, this);
 	weakSource_ = obs_source_get_weak_source(source);

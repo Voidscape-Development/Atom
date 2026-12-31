@@ -39,8 +39,9 @@ public:
 	AudioMeter(const AudioMeter &) = delete;
 	AudioMeter &operator=(const AudioMeter &) = delete;
 
-	/// Listens to the named source, or stops listening when the name is empty. Re-attaching to
-	/// the same name is a no-op, so this is safe to call every time settings change.
+	/// Listens to the named source, or stops listening when the name is empty. A no-op while
+	/// already listening to that name, and another attempt while the source could not be found,
+	/// so it is safe to call both when settings change and now and then while running.
 	void attach(const std::string &sourceName);
 	void detach();
 

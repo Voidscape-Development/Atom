@@ -178,7 +178,7 @@ struct SimContext {
 	Vec2 target;
 
 	/// Seconds since the source was created; used for time-varying fields such as turbulence.
-	float time = 0.0f;
+	double time = 0.0;
 
 	/// Other scene sources the emitter tracks, for collision and attraction behaviours.
 	std::vector<SceneObject> objects;

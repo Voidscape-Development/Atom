@@ -63,17 +63,20 @@ float4 PSBrightPass(SpriteInOut vert_in) : TARGET
 	return float4(color.rgb * keep, color.a * keep);
 }
 
+float4 BlurTaps(float2 uv, float2 offset)
+{
+	return image.Sample(atomSampler, uv + offset) + image.Sample(atomSampler, uv - offset);
+}
+
 float4 PSBlur(SpriteInOut vert_in) : TARGET
 {
-	// Nine-tap Gaussian; `texel` carries both the direction and the step size.
-	float weights[5] = {0.227027, 0.194594, 0.121621, 0.054054, 0.016216};
-
-	float4 sum = image.Sample(atomSampler, vert_in.uv) * weights[0];
-	for (int i = 1; i < 5; i++) {
-		float2 offset = texel * float(i);
-		sum += image.Sample(atomSampler, vert_in.uv + offset) * weights[i];
-		sum += image.Sample(atomSampler, vert_in.uv - offset) * weights[i];
-	}
+	// Nine-tap Gaussian; `texel` carries both the direction and the step size. The weights are
+	// written out because OpenGL's shader compiler refuses an array initializer here.
+	float4 sum = image.Sample(atomSampler, vert_in.uv) * 0.227027;
+	sum += BlurTaps(vert_in.uv, texel) * 0.194594;
+	sum += BlurTaps(vert_in.uv, texel * 2.0) * 0.121621;
+	sum += BlurTaps(vert_in.uv, texel * 3.0) * 0.054054;
+	sum += BlurTaps(vert_in.uv, texel * 4.0) * 0.016216;
 	return sum;
 }
 
